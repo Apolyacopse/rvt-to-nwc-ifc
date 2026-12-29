@@ -1,0 +1,38 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- net10.0-windows is the program with its window; net10.0 is the same converter without the window, for tests on Linux. -->
+  <PropertyGroup>
+    <TargetFrameworks>net10.0-windows;net10.0</TargetFrameworks>
+    <OutputType>Exe</OutputType>
+    <OutputType Condition="'$(TargetFramework)' == 'net10.0-windows'">WinExe</OutputType>
+    <UseWindowsForms Condition="'$(TargetFramework)' == 'net10.0-windows'">true</UseWindowsForms>
+    <DefineConstants Condition="'$(TargetFramework)' == 'net10.0-windows'">$(DefineConstants);WINDOW</DefineConstants>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <RollForward>LatestMinor</RollForward>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <AssemblyName>AVA_RVT_to_IFC</AssemblyName>
+    <RootNamespace>AvaTools.RvtToIfc</RootNamespace>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationHighDpiMode>SystemAware</ApplicationHighDpiMode>
+    <NoWarn>$(NoWarn);WFO0003</NoWarn>
+    <Version>0.6.0</Version>
+    <Company>AVA Tools</Company>
+    <Product>AVA Tools - RVT to IFC Converter</Product>
+    <Authors>AVA Tools</Authors>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+    <DebugType>none</DebugType>
+    <PathMap>$(MSBuildProjectDirectory)=.</PathMap>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Remove="MainForm.cs" Condition="'$(TargetFramework)' == 'net10.0'" />
+    <!-- RvtIO (MIT) built from source with one correction, see RvtIO_correction.patch. ModelConverter and ModelFix read private
+         members of this exact build. The packages below are what RvtIO itself needs. -->
+    <Reference Include="RvtIO"><HintPath>lib/RvtIO.dll</HintPath></Reference>
+    <PackageReference Include="BouncyCastle.Cryptography" Version="2.7.0" />
+    <PackageReference Include="OpenMcdf" Version="3.4.0" />
+    <PackageReference Include="SharpZipLib" Version="1.4.2" />
+  </ItemGroup>
+</Project>

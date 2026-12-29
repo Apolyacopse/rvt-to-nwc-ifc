@@ -1,0 +1,328 @@
+diff --git a/src/NwcIO/Internal/Container/NativeCacheGeometryWriter.cs b/src/NwcIO/Internal/Container/NativeCacheGeometryWriter.cs
+index ae3f7d7..9507a3c 100644
+--- a/src/NwcIO/Internal/Container/NativeCacheGeometryWriter.cs
++++ b/src/NwcIO/Internal/Container/NativeCacheGeometryWriter.cs
+@@ -30,6 +30,9 @@ internal sealed class NativeCacheGeometryWriter : IDisposable
+         if (mesh.LineColors is { } lineColors && (!lines || lineColors.Count != mesh.Vertices.Count))
+             throw new ArgumentException("Native NWC line colors must match the source vertex count.", nameof(mesh));
+ 
++        if (!points && !lines && WriteIndexed(mesh, feetPerUnit) is { } compact)
++            return compact;
++
+         using var record = new NativeCacheBinaryWriter();
+         // Only triangles need the rounded positions again to compute face normals.
+         Vector3d[]? vertices = points || lines ? null : new Vector3d[vertexCount];
+@@ -111,6 +114,116 @@ internal sealed class NativeCacheGeometryWriter : IDisposable
+         }
+     }
+ 
++    /// <summary>Triangles with their own vertex normals: every vertex is stored once and the corners refer to it. Null when the mesh has no normals.</summary>
++    private static (byte[] Data, BoundingBox3d Bounds, int PrimitiveCount)? WriteIndexed(NwcMesh mesh, double feetPerUnit)
++    {
++        if (mesh.Normals is not { } normals || normals.Count != mesh.Vertices.Count)
++            return null;
++
++        // Vertices in the order in which the corners first use them.
++        var order = new List<int>();
++        var place = new Dictionary<int, int>();
++        var corners = new int[mesh.Indices.Count];
++        for (int i = 0; i < corners.Length; i++)
++        {
++            int index = mesh.Indices[i];
++            if ((uint)index >= (uint)mesh.Vertices.Count)
++                throw new ArgumentException("A native NWC index is outside its vertex buffer.", nameof(mesh));
++            if (!place.TryGetValue(index, out corners[i]))
++            {
++                place.Add(index, corners[i] = order.Count);
++                order.Add(index);
++            }
++        }
++        if (order.Count > ushort.MaxValue)
++            return null; // the corner codes hold 16 bits
++
++        using var record = new NativeCacheBinaryWriter();
++        var min = new Vector3d(double.PositiveInfinity, double.PositiveInfinity, double.PositiveInfinity);
++        var max = new Vector3d(double.NegativeInfinity, double.NegativeInfinity, double.NegativeInfinity);
++        record.Write(100);
++        record.Write(94);
++        record.Write(101);
++        record.Write(60);
++        record.Write(order.Count);
++        record.Write(3 * order.Count);
++        foreach (int index in order)
++        {
++            Vector3d position = mesh.Vertices[index] * feetPerUnit;
++            float x = (float)position.X, y = (float)position.Y, z = (float)position.Z;
++            if (!float.IsFinite(x) || !float.IsFinite(y) || !float.IsFinite(z))
++                throw new ArgumentException("A native NWC vertex is outside the finite single-precision range.", nameof(mesh));
++            record.Write(x);
++            record.Write(y);
++            record.Write(z);
++            min = new(Math.Min(min.X, x), Math.Min(min.Y, y), Math.Min(min.Z, z));
++            max = new(Math.Max(max.X, x), Math.Max(max.Y, y), Math.Max(max.Z, z));
++        }
++        record.Write(0); // UV slot
++        record.Write(102);
++        record.Write(100);
++        record.Write(-order.Count);
++        record.Write(order.Count);
++        uint pending = 0;
++        int half = 0;
++        foreach (int index in order)
++        {
++            Vector3d normal = normals[index].Normalize();
++            foreach (double part in (ReadOnlySpan<double>)[normal.X, normal.Y, normal.Z])
++            {
++                ushort packed = double.IsFinite(part) ? PackNormal(part) : (ushort)0;
++                if (half++ % 2 == 0)
++                    pending = (uint)packed << 16;
++                else
++                    record.Write(pending | packed);
++            }
++        }
++        if (half % 2 != 0)
++            record.Write(pending);
++        record.Write(0); // colour slot
++        WritePrimitiveLengths(record, corners.Length / 3, 3);
++        record.Write(corners.Length);
++        WriteTokens(record, corners, order.Count);
++        return (record.Finish(), new(min, max), corners.Length / 3);
++    }
++
++    /// <summary>The corner numbers as one to three bytes each: a run of new numbers, a copy from further back, or the number itself.</summary>
++    private static void WriteTokens(NativeCacheBinaryWriter record, int[] values, int count)
++    {
++        var last = new int[count];
++        int next = 0;
++        for (int i = 0; i < values.Length;)
++        {
++            int run = 0;
++            while (run < 64 && i + run < values.Length && values[i + run] == next + run)
++                last[next + run] = i + run++;
++            if (run > 0)
++            {
++                record.Write((byte)(run - 1));
++                next += run;
++                i += run;
++                continue;
++            }
++
++            int value = values[i], back = i - last[value];
++            if (back < 64)
++                record.Write((byte)(0x40 + back));
++            else if (back < 4096)
++            {
++                record.Write((byte)(0xE0 | back >> 8));
++                record.Write((byte)back);
++            }
++            else
++            {
++                record.Write((byte)0xF0);
++                record.Write((byte)(value >> 8));
++                record.Write((byte)value);
++            }
++            last[value] = i++;
++        }
++        record.Align(4);
++    }
++
+     private static void WriteColors(NativeCacheBinaryWriter record, IReadOnlyList<RgbaColor>? colors, IReadOnlyList<int>? indices)
+     {
+         if (colors is null)
+diff --git a/src/NwcIO/Internal/Container/NativeCacheModelWriter.cs b/src/NwcIO/Internal/Container/NativeCacheModelWriter.cs
+index 603ec59..421f4e9 100644
+--- a/src/NwcIO/Internal/Container/NativeCacheModelWriter.cs
++++ b/src/NwcIO/Internal/Container/NativeCacheModelWriter.cs
+@@ -19,6 +19,9 @@ internal sealed class NativeCacheModelWriter : IDisposable
+     private readonly List<Guid> _guids = [];
+     private readonly List<int> _hiddenNodes = [];
+     private readonly Dictionary<RgbaColor, int> _appearances = [];
++    private readonly Dictionary<string, int> _records = [];
++    private readonly HashSet<NwcPropertyTab> _sharedTabs;
++    private readonly Dictionary<NwcPropertyTab, int> _writtenTabs = [];
+     private readonly ILookup<NwcNode?, NwcMesh> _meshes;
+     private readonly double _feetPerUnit;
+     private int _propertyCount;
+@@ -34,6 +37,8 @@ internal sealed class NativeCacheModelWriter : IDisposable
+         _feetPerUnit = (document.MetresPerUnit ??
+             throw new ArgumentException("Native NWC output requires known document units.", nameof(document))) / 0.3048;
+         _meshes = document.Meshes.ToLookup(mesh => mesh.Node);
++        _sharedTabs = nodes.SelectMany(node => node.PropertyTabs).GroupBy(tab => tab, ReferenceEqualityComparer.Instance)
++            .Where(group => group.Count() > 1).Select(group => (NwcPropertyTab)group.Key!).ToHashSet();
+     }
+ 
+     public static IReadOnlyList<NativeCacheSegment> Serialize(NwcDocument document)
+@@ -82,7 +87,7 @@ internal sealed class NativeCacheModelWriter : IDisposable
+             WritePartitionProps(),
+             Single(Cache + "LcOpNwdLogicalHierarchy", hierarchy),
+             Single(Cache + "LcOpNwdFragments", fragments),
+-            Single(Cache + "LcOpNwdSpatialHierarchy", WriteSpatialHierarchy(_recordLengths.Count)),
++            Single(Cache + "LcOpNwdSpatialHierarchy", WriteSpatialHierarchy(document.Meshes.Count)),
+             Single(Cache + "LcOpGuidStore", WriteGuids()),
+             Single("LcOpOdyFileInfoChunk", WriteFileInfo(sourceName, identity)),
+         ];
+@@ -127,29 +132,43 @@ internal sealed class NativeCacheModelWriter : IDisposable
+ 
+         int seq = ++_sequence;
+         if (node.IsHidden) _hiddenNodes.Add(seq);
+-        var properties = ModelProperties(node, needsIfcParameter)
++        // Tabs that the caller gives whole are written in their order. A tab object that several nodes hold is stored once, in the tree.
++        bool wholeTabs = node.PropertyTabs.Count > 0;
++        var properties = wholeTabs ? [] : ModelProperties(node, needsIfcParameter)
+             .GroupBy(property => (property.Class, Tab: property.TabInternalName ?? property.Class)).ToArray();
+         var id = node.Properties.FirstOrDefault(property => property.Class == "Revit" && property.Name == "Element ID");
+         bool hasId = int.TryParse(id?.Value, NumberStyles.None, CultureInfo.InvariantCulture, out int elementId) && elementId > 0;
+-        WriteNodeHeader(isGroup, node.Name, node.Class, element, properties.Length + (hasId ? 1 : 0), node.IsHidden);
++        WriteNodeHeader(isGroup, node.Name, node.Class, element, properties.Length + node.PropertyTabs.Count + (hasId ? 1 : 0), node.IsHidden);
++        foreach (NwcPropertyTab tab in node.PropertyTabs)
++        {
++            if (tab.InternalName == "LcRevitId" && tab.Properties is [{ IntValue: long revitId }])
++            {
++                WriteElementId(revitId);
++                continue;
++            }
++            if (_writtenTabs.TryGetValue(tab, out int written))
++            {
++                _hierarchy.Write(1);
++                _hierarchy.Write(written);
++            }
++            else if (_sharedTabs.Contains(tab))
++                _writtenTabs.Add(tab, WritePropertyTab(_hierarchy, tab.Name, tab.InternalName ?? tab.Name, tab.Properties));
++            else
++            {
++                _hierarchy.Write(0);
++                WritePropertyTab(_properties, tab.Name, tab.InternalName ?? tab.Name, tab.Properties);
++                _propertyCount++;
++            }
++        }
+         foreach (var group in properties)
+         {
+             _hierarchy.Write(0);
+-            WritePropertyTab(group.Key.Class, group.Key.Tab, group);
++            WritePropertyTab(_properties, group.Key.Class, group.Key.Tab, group);
+             _propertyCount++;
+         }
+ 
+         if (hasId)
+-        {
+-            _hierarchy.Write(0);
+-            _properties.NewObject(66);
+-            _properties.WriteText(null);
+-            WriteName(_properties, "Element ID", "LcRevitId");
+-            _properties.Write(0x01000000);
+-            _properties.Align(8);
+-            _properties.Write((long)elementId);
+-            _propertyCount++;
+-        }
++            WriteElementId(elementId);
+ 
+         if (isGroup)
+         {
+@@ -173,26 +192,69 @@ internal sealed class NativeCacheModelWriter : IDisposable
+         _hierarchy.NewObject(group ? 53 : 22);
+         _hierarchy.WriteText(name);
+         WriteName(_hierarchy, name, type);
+-        _hierarchy.Write(hidden ? 1 : 0);
++        // Selection level and icon in Navisworks, as in the files of its Revit exporter.
++        int level = !group ? 0 : type switch
++        {
++            "LcRevitLayer" => 0x80000,
++            "LcRevitCollection" => 0xC0000,
++            "LcRevitComposite" => 0x200000,
++            "LcRevitInstance" => 0x40000,
++            _ => 0,
++        };
++        _hierarchy.Write(level | (hidden ? 1 : 0));
+         _hierarchy.Write(element);
+         _hierarchy.Write(propertyCount);
+     }
+ 
+-    private void WritePropertyTab(string name, string internalName, IEnumerable<NwcPropertyRecord> properties)
++    /// <summary>The object that Navisworks uses to find the element in Revit (switchback).</summary>
++    private void WriteElementId(long elementId)
+     {
+-        _properties.NewObject(86);
++        _hierarchy.Write(0);
++        _properties.NewObject(66);
+         _properties.WriteText(null);
+-        WriteName(_properties, name, internalName);
++        WriteName(_properties, "Element ID", "LcRevitId");
+         _properties.Write(0x01000000);
+-        _properties.Write(properties.Count());
++        _properties.Align(8);
++        _properties.Write(elementId);
++        _propertyCount++;
++    }
++
++    private static int WritePropertyTab(NativeCacheBinaryWriter writer, string name, string internalName, IEnumerable<NwcPropertyRecord> properties)
++    {
++        int tab = writer.NewObject(86);
++        writer.WriteText(null);
++        WriteName(writer, name, internalName);
++        writer.Write(0x01000000);
++        writer.Write(properties.Count());
+         foreach (var property in properties)
+         {
+-            WriteName(_properties, property.Name, property.InternalName ?? property.Name);
+-            // A type-9 identifier is not a type-4 Revit IFC_GUID override.
+-            _properties.Write(property.ValueType == 9 ? 9 : 4);
+-            _properties.WriteText(property.Value ?? property.IntValue?.ToString(CultureInfo.InvariantCulture)
+-                ?? property.DoubleValue?.ToString("R", CultureInfo.InvariantCulture));
++            WriteName(writer, property.Name, property.InternalName ?? property.Name);
++            switch (property.ValueType)
++            {
++                // Number, length in feet, angle in radians, area in square feet, volume in cubic feet
++                case 1 or 6 or 7 or 10 or 11 when property.DoubleValue is double number && double.IsFinite(number):
++                    writer.Write(property.ValueType);
++                    writer.WriteDouble(number);
++                    break;
++                // Integer, yes or no
++                case 2 or 3 when property.IntValue is >= int.MinValue and <= int.MaxValue:
++                    writer.Write(property.ValueType);
++                    writer.Write((int)property.IntValue.Value);
++                    break;
++                // Name of another Revit element
++                case 8 when property.Value is not null && property.ReferenceClass is not null:
++                    writer.Write(8);
++                    WriteName(writer, property.Value, property.ReferenceClass);
++                    break;
++                default:
++                    // A type-9 identifier is not a type-4 Revit IFC_GUID override.
++                    writer.Write(property.ValueType == 9 ? 9 : 4);
++                    writer.WriteText(property.Value ?? property.IntValue?.ToString(CultureInfo.InvariantCulture)
++                        ?? property.DoubleValue?.ToString("R", CultureInfo.InvariantCulture));
++                    break;
++            }
+         }
++        return tab;
+     }
+ 
+     private void WriteFragment(NwcMesh mesh, int sequence, bool hidden)
+@@ -201,8 +263,14 @@ internal sealed class NativeCacheModelWriter : IDisposable
+         double radius = (bounds.Max - bounds.Min).Length / 2;
+         if (!float.IsFinite((float)radius))
+             throw new ArgumentException("A native NWC mesh is too large for its fragment bounds.");
+-        _geometry.Write(data);
+-        _recordLengths.Add(data.Length);
++        // Shapes that are equal to the last bit are stored once.
++        string hash = Convert.ToBase64String(SHA256.HashData(data));
++        if (!_records.TryGetValue(hash, out int record))
++        {
++            _geometry.Write(data);
++            _recordLengths.Add(data.Length);
++            _records.Add(hash, record = _recordLengths.Count);
++        }
+         _fragments.NewObject(13);
+         _fragments.WriteDouble(radius);
+         _fragments.Write(primitiveCount);
+@@ -243,8 +311,8 @@ internal sealed class NativeCacheModelWriter : IDisposable
+ 
+         WriteVector(_fragments, translation);
+         _fragments.Write((float)radius);
+-        _fragments.Write(_recordLengths.Count);
+-        _fragments.Write(_recordLengths.Count);
++        _fragments.Write(record);
++        _fragments.Write(record);
+     }
+ 
+     // The geometry reference stores the same offset as the pose. Only lengths are converted to feet.

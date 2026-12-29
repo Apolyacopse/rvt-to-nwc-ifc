@@ -1,0 +1,6 @@
+* text=auto
+*.patch -text
+*.exe binary
+*.dll binary
+*.mp4 binary
+*.png binary

@@ -1,0 +1,51 @@
+1
+00:00:00,600 --> 00:00:04,457
+Revit files to Navisworks and IFC, without opening Revit.
+
+2
+00:00:04,837 --> 00:00:10,765
+Two free converters for Windows: RVT to NWC, and RVT to IFC.
+
+3
+00:00:12,315 --> 00:00:15,155
+Add your Revit files, choose a folder, and click Run.
+
+4
+00:00:15,535 --> 00:00:20,755
+The program reads the files itself. Neither Revit nor Navisworks has to be installed.
+
+5
+00:00:21,135 --> 00:00:25,843
+This is a real run: five sample models to NWC, in under a minute.
+
+6
+00:00:27,993 --> 00:00:34,082
+The NWC opens in Navisworks, with the selection tree, the colours and the Revit parameters.
+
+7
+00:00:34,462 --> 00:00:38,793
+Element IDs are kept, so you can go back to the same element in Revit.
+
+8
+00:00:40,343 --> 00:00:47,201
+The second converter writes IFC4 or IFC2x3, with classes, storeys and property sets.
+
+9
+00:00:48,751 --> 00:00:54,066
+Every run also writes a log, and a check list of elements that are missing or incomplete.
+
+10
+00:00:55,616 --> 00:01:02,969
+Autodesk does not publish the RVT and NWC formats, so use the results for viewing and coordination.
+
+11
+00:01:03,349 --> 00:01:08,055
+And compare one model with your own Revit export before you rely on the numbers.
+
+12
+00:01:09,605 --> 00:01:12,246
+Both are open source, and feedback is welcome.
+
+13
+00:01:12,626 --> 00:01:13,864
+The link is in the post.

@@ -1,0 +1,1182 @@
+diff --git a/src/RvtIO/Geometry/Meshing/CylinderMesher.cs b/src/RvtIO/Geometry/Meshing/CylinderMesher.cs
+index 4eb3a8d..72c9d40 100644
+--- a/src/RvtIO/Geometry/Meshing/CylinderMesher.cs
++++ b/src/RvtIO/Geometry/Meshing/CylinderMesher.cs
+@@ -152,8 +152,10 @@ internal static class CylinderMesher
+         int outer = 0;
+         for (int i = 1; i < raw.Count; i++)
+             if (Math.Abs(SignedArea2(raw[i].Uv)) > Math.Abs(SignedArea2(raw[outer].Uv))) outer = i;
+-        var ou = raw[outer].Uv;
+-        var box = (X0: ou.Min(p => p.X), Y0: ou.Min(p => p.Y), X1: ou.Max(p => p.X), Y1: ou.Max(p => p.Y));
++        // The grid covers every loop: a face can hold several patches beside each other, and a patch outside the box of the largest loop
++        // would get no triangles.
++        var all = raw.SelectMany(r => r.Uv).ToList();
++        var box = (X0: all.Min(p => p.X), Y0: all.Min(p => p.Y), X1: all.Max(p => p.X), Y1: all.Max(p => p.Y));
+ 
+         var segs = new List<LoopSegment>();
+         var stored = new List<List<(double X, double Y)>>();
+diff --git a/src/RvtIO/Geometry/Meshing/MeshStitcher.cs b/src/RvtIO/Geometry/Meshing/MeshStitcher.cs
+new file mode 100644
+index 0000000..1b1e4ec
+--- /dev/null
++++ b/src/RvtIO/Geometry/Meshing/MeshStitcher.cs
+@@ -0,0 +1,216 @@
++namespace RvtIO.Geometry.Meshing;
++
++/// <summary>
++/// Joins the face meshes of one solid. Every face samples its own edges, and two faces can hold the same edge with different curves (an arc on one
++/// side, an interpolated curve on the other), so the points along the common edge differ and a thin gap stays open between them. Both sides get
++/// the points of both: the triangles along the gap are divided, no point leaves its face, and the edge is closed. A gap that is wider than
++/// the sampling explains (a face that is missing) is left as it is.
++/// </summary>
++internal static class MeshStitcher
++{
++    /// <summary>Points closer than this (feet, 0.01 mm) are one vertex.</summary>
++    private const double Weld = 3.28e-5;
++    /// <summary>The largest distance between the two sides of a gap, as a part of the length of the longer facet edge beside it (a full
++    /// circle of 5 pieces has 0.16).</summary>
++    private const double GapShare = 0.2;
++    private const int MaxSteps = 4096;
++
++    internal static Mesh Join(IReadOnlyList<Mesh> meshes)
++    {
++        var positions = new List<double[]>();
++        var triangles = new List<int[]>();
++        var index = new VertexIndex(positions);
++        foreach (var mesh in meshes)
++        {
++            var ids = mesh.Vertices.Select(index.Add).ToArray();
++            foreach (var t in mesh.Triangles)
++            {
++                int a = ids[t[0]], b = ids[t[1]], c = ids[t[2]];
++                if (a != b && b != c && a != c) triangles.Add([a, b, c]);
++            }
++        }
++        // a second pass joins what the first one brought together
++        for (int pass = 0; pass < 3; pass++)
++            if (!Pass(positions, triangles)) break;
++        return new Mesh { Vertices = positions.ToArray(), Triangles = triangles.ToArray() };
++    }
++
++    private static bool Pass(List<double[]> positions, List<int[]> triangles)
++    {
++        var owner = new Dictionary<(int A, int B), List<int>>();
++        for (int t = 0; t < triangles.Count; t++)
++            for (int k = 0; k < 3; k++)
++                Owners(owner, (triangles[t][k], triangles[t][(k + 1) % 3])).Add(t);
++        var from = new Dictionary<int, List<int>>();
++        var into = new Dictionary<int, List<int>>();
++        var open = new HashSet<(int A, int B)>();
++        foreach (var ((a, b), list) in owner)
++        {
++            int others = owner.TryGetValue((b, a), out var back) ? back.Count : 0;
++            if (list.Count <= others) continue;
++            open.Add((a, b));
++            Neighbours(from, a).Add(b);
++            Neighbours(into, b).Add(a);
++        }
++        if (open.Count == 0) return false;
++        bool changed = false;
++        foreach (int start in from.Keys.Order().ToList())
++            foreach (int next in from[start].ToList())
++            {
++                if (!open.Contains((start, next)) || !into.TryGetValue(start, out var backs)) continue;
++                foreach (int previous in backs.OrderBy(p => p == next ? double.MaxValue : -Cosine(positions, start, next, p)).ToList())
++                {
++                    if (previous == next || !open.Contains((previous, start)) || Cosine(positions, start, next, previous) < 0.75) continue;
++                    if (Walk(positions, from, into, open, start, next, previous) is not { } gap) continue;
++                    Close(positions, triangles, owner, gap.One, gap.Other);
++                    for (int i = 1; i < gap.One.Count; i++) open.Remove((gap.One[i - 1], gap.One[i]));
++                    for (int i = 1; i < gap.Other.Count; i++) open.Remove((gap.Other[i], gap.Other[i - 1]));
++                    changed = true;
++                    break;
++                }
++            }
++        return changed;
++    }
++
++    /// <summary>Follows both sides of a gap from a common vertex to the next common vertex. One runs along the open edges, Other against them.
++    /// Null when the sides part.</summary>
++    private static (List<int> One, List<int> Other)? Walk(List<double[]> positions, Dictionary<int, List<int>> from,
++        Dictionary<int, List<int>> into, HashSet<(int A, int B)> open, int start, int next, int previous)
++    {
++        List<int> one = [start, next], other = [start, previous];
++        double lengthOne = Distance(positions[start], positions[next]), lengthOther = Distance(positions[start], positions[previous]);
++        for (int step = 0; step < MaxSteps; step++)
++        {
++            int a = one[^1], b = other[^1];
++            if (a == b) return (one, other);
++            bool advanceOne = lengthOne <= lengthOther;
++            // one side can already stand on the end vertex that the other one still has to reach
++            var (side, options, length) = advanceOne ? (one, from.GetValueOrDefault(a), lengthOne) : (other, into.GetValueOrDefault(b), lengthOther);
++            int end = side[^1], best = -1;
++            double bestCosine = 0.5;
++            foreach (int candidate in options ?? [])
++            {
++                if (candidate == side[^2] || !open.Contains(advanceOne ? (end, candidate) : (candidate, end))) continue;
++                double cosine = -Cosine(positions, end, side[^2], candidate);
++                if (cosine > bestCosine) { bestCosine = cosine; best = candidate; }
++            }
++            if (best < 0 || side.Contains(best)) return null;
++            side.Add(best);
++            double added = Distance(positions[end], positions[best]);
++            if (advanceOne) lengthOne = length + added; else lengthOther = length + added;
++            // the new point lies beside a facet edge of the other side, or the other side has not come so far yet
++            var facing = advanceOne ? other : one;
++            double ahead = (advanceOne ? lengthOne : lengthOther) - (advanceOne ? lengthOther : lengthOne);
++            double near = double.MaxValue, widest = added;
++            for (int i = Math.Max(1, facing.Count - 3); i < facing.Count; i++)
++            {
++                near = Math.Min(near, ToSegment(positions[best], positions[facing[i - 1]], positions[facing[i]]));
++                widest = Math.Max(widest, Distance(positions[facing[i - 1]], positions[facing[i]]));
++            }
++            if (near > GapShare * widest + Math.Max(0, ahead)) return null;
++        }
++        return null;
++    }
++
++    /// <summary>Puts the inner points of both sides, in the order of their share of the length, on both sides.</summary>
++    private static void Close(List<double[]> positions, List<int[]> triangles, Dictionary<(int A, int B), List<int>> owner, List<int> one, List<int> other)
++    {
++        var shareOne = Shares(positions, one);
++        var shareOther = Shares(positions, other);
++        Insert(triangles, owner, one, shareOne, other, shareOther, forward: true);
++        Insert(triangles, owner, other, shareOther, one, shareOne, forward: false);
++    }
++
++    private static void Insert(List<int[]> triangles, Dictionary<(int A, int B), List<int>> owner, List<int> side, double[] shares,
++        List<int> points, double[] pointShares, bool forward)
++    {
++        int p = 1;
++        for (int i = 1; i < side.Count; i++)
++        {
++            int a = side[i - 1], b = side[i];
++            for (; p < points.Count - 1 && (pointShares[p] < shares[i] || pointShares[p] == shares[i] && !forward || i == side.Count - 1); p++)
++            {
++                if (forward) Split(triangles, owner, a, b, points[p]);
++                else Split(triangles, owner, b, a, points[p]);
++                a = points[p];
++            }
++        }
++    }
++
++    /// <summary>Divides the triangle on the open edge a to b at the vertex p.</summary>
++    private static void Split(List<int[]> triangles, Dictionary<(int A, int B), List<int>> owner, int a, int b, int p)
++    {
++        if (p == a || p == b || !owner.TryGetValue((a, b), out var list) || list.Count == 0) return;
++        int t = list[^1];
++        var triangle = triangles[t];
++        int c = triangle.First(v => v != a && v != b);
++        if (c == p) return;
++        Owners(owner, (a, b)).Remove(t);
++        Owners(owner, (b, c)).Remove(t);
++        triangles[t] = [a, p, c];
++        int added = triangles.Count;
++        triangles.Add([p, b, c]);
++        Owners(owner, (a, p)).Add(t);
++        Owners(owner, (p, c)).Add(t);
++        Owners(owner, (p, b)).Add(added);
++        Owners(owner, (b, c)).Add(added);
++        Owners(owner, (c, p)).Add(added);
++    }
++
++    private static double[] Shares(List<double[]> positions, List<int> side)
++    {
++        var result = new double[side.Count];
++        for (int i = 1; i < side.Count; i++) result[i] = result[i - 1] + Distance(positions[side[i - 1]], positions[side[i]]);
++        double total = result[^1];
++        for (int i = 1; i < side.Count; i++) result[i] /= total;
++        return result;
++    }
++
++    private static List<int> Owners(Dictionary<(int A, int B), List<int>> map, (int, int) key) =>
++        map.TryGetValue(key, out var list) ? list : map[key] = new List<int>(1);
++
++    private static List<int> Neighbours(Dictionary<int, List<int>> map, int key) =>
++        map.TryGetValue(key, out var list) ? list : map[key] = new List<int>(1);
++
++    /// <summary>The cosine of the angle at a vertex between the directions to two others.</summary>
++    private static double Cosine(List<double[]> positions, int at, int to, int toOther)
++    {
++        double[] o = positions[at], p = positions[to], q = positions[toOther];
++        double dot = 0, lp = 0, lq = 0;
++        for (int k = 0; k < 3; k++) { double u = p[k] - o[k], v = q[k] - o[k]; dot += u * v; lp += u * u; lq += v * v; }
++        return dot / Math.Sqrt(lp * lq);
++    }
++
++    private static double Distance(double[] a, double[] b) =>
++        Math.Sqrt((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]) + (a[2] - b[2]) * (a[2] - b[2]));
++
++    private static double ToSegment(double[] p, double[] a, double[] b)
++    {
++        double dot = 0, square = 0;
++        for (int k = 0; k < 3; k++) { dot += (p[k] - a[k]) * (b[k] - a[k]); square += (b[k] - a[k]) * (b[k] - a[k]); }
++        double t = square > 0 ? Math.Clamp(dot / square, 0, 1) : 0;
++        return Distance(p, [a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1]), a[2] + t * (b[2] - a[2])]);
++    }
++
++    private sealed class VertexIndex(List<double[]> positions)
++    {
++        private readonly Dictionary<(long, long, long), List<int>> cells = new();
++
++        internal int Add(double[] p)
++        {
++            long x = (long)Math.Floor(p[0] / Weld), y = (long)Math.Floor(p[1] / Weld), z = (long)Math.Floor(p[2] / Weld);
++            int found = -1;
++            for (long dx = -1; dx <= 1; dx++)
++                for (long dy = -1; dy <= 1; dy++)
++                    for (long dz = -1; dz <= 1; dz++)
++                        if (cells.TryGetValue((x + dx, y + dy, z + dz), out var cell))
++                            foreach (int id in cell)
++                                if ((found < 0 || id < found) && Distance(positions[id], p) <= Weld) found = id;
++            if (found >= 0) return found;
++            if (!cells.TryGetValue((x, y, z), out var own)) cells[(x, y, z)] = own = new List<int>();
++            own.Add(positions.Count);
++            positions.Add(p);
++            return positions.Count - 1;
++        }
++    }
++}
+diff --git a/src/RvtIO/Ifc/IfcExporter.Ifc4.cs b/src/RvtIO/Ifc/IfcExporter.Ifc4.cs
+index 0577a6b..85a9c86 100644
+--- a/src/RvtIO/Ifc/IfcExporter.Ifc4.cs
++++ b/src/RvtIO/Ifc/IfcExporter.Ifc4.cs
+@@ -78,6 +78,20 @@ public partial class IfcExporter
+         "IFCFURNITURE", "IFCSYSTEMFURNITUREELEMENT",
+     };
+ 
++    /// <summary>IFC4 occurrence classes below the general flow classes. All of them have PredefinedType as their ninth attribute.</summary>
++    private static readonly HashSet<string> Ifc4ExactFlowClasses = new(StringComparer.Ordinal)
++    {
++        "IFCPIPESEGMENT", "IFCDUCTSEGMENT", "IFCCABLECARRIERSEGMENT", "IFCCABLESEGMENT", "IFCPIPEFITTING", "IFCDUCTFITTING",
++        "IFCCABLECARRIERFITTING", "IFCCABLEFITTING", "IFCJUNCTIONBOX", "IFCVALVE", "IFCDAMPER", "IFCAIRTERMINALBOX", "IFCFLOWMETER",
++        "IFCELECTRICTIMECONTROL", "IFCPROTECTIVEDEVICE", "IFCSWITCHINGDEVICE", "IFCAIRTERMINAL", "IFCAUDIOVISUALAPPLIANCE",
++        "IFCCOMMUNICATIONSAPPLIANCE", "IFCELECTRICAPPLIANCE", "IFCFIRESUPPRESSIONTERMINAL", "IFCLAMP", "IFCLIGHTFIXTURE",
++        "IFCMEDICALDEVICE", "IFCOUTLET", "IFCSANITARYTERMINAL", "IFCSPACEHEATER", "IFCSTACKTERMINAL", "IFCWASTETERMINAL",
++        "IFCCOMPRESSOR", "IFCFAN", "IFCPUMP", "IFCTANK", "IFCELECTRICFLOWSTORAGEDEVICE", "IFCDUCTSILENCER", "IFCFILTER", "IFCINTERCEPTOR",
++        "IFCAIRTOAIRHEATRECOVERY", "IFCBOILER", "IFCBURNER", "IFCCHILLER", "IFCCOIL", "IFCCONDENSER", "IFCCOOLEDBEAM", "IFCCOOLINGTOWER",
++        "IFCENGINE", "IFCEVAPORATIVECOOLER", "IFCEVAPORATOR", "IFCHEATEXCHANGER", "IFCHUMIDIFIER", "IFCMOTORCONNECTION", "IFCELECTRICMOTOR",
++        "IFCELECTRICGENERATOR", "IFCSOLARDEVICE", "IFCTRANSFORMER", "IFCTUBEBUNDLE", "IFCUNITARYEQUIPMENT",
++    };
++
+     private static readonly HashSet<string> Ifc4NineArgProductClassesNeedingPredefinedType = new(StringComparer.Ordinal)
+     {
+         // Note: IFCSLAB, IFCROOF, IFCFOOTING, IFCCOVERING, IFCRAILING, IFCSTAIR, IFCRAMP, IFCBUILDINGELEMENTPROXY already write 9 arguments.
+@@ -377,6 +391,20 @@ public partial class IfcExporter
+             return dirId;
+         }
+ 
++        // IFC4 has an occurrence class for every type class: a pipe is an IfcPipeSegment, not only an IfcFlowSegment.
++        var exactClassByProduct = new Dictionary<int, string>();
++        for (int i = 0; i < w.EntityCount; i++)
++        {
++            var (_, relation, relationArgs) = w.EntityAt(i);
++            if (relation != "IFCRELDEFINESBYTYPE") continue;
++            string[] parts = SplitStepArguments(relationArgs);
++            if (parts.Length != 6 || !TryEntityId(parts[5], out int typeEntity) || !dirLookupIndex.TryGetValue(typeEntity, out int typeIndex)) continue;
++            string typeClass = w.EntityAt(typeIndex).Type;
++            if (!typeClass.EndsWith("TYPE", StringComparison.Ordinal) || !Ifc4ExactFlowClasses.Contains(typeClass[..^4])) continue;
++            foreach (string token in SplitStepArguments(parts[4][1..^1]))
++                if (TryEntityId(token, out int product)) exactClassByProduct[product] = typeClass[..^4];
++        }
++
+         // Ensure all entities comply with IFC4 attribute counts, renamed types, and WHERE rules.
+         int upgradeLoopCount = w.EntityCount;
+         for (int i = 0; i < upgradeLoopCount; i++)
+@@ -625,6 +653,13 @@ public partial class IfcExporter
+                     }
+                     break;
+ 
++                case "IFCFLOWSEGMENT" or "IFCFLOWFITTING" or "IFCFLOWCONTROLLER" or "IFCFLOWTERMINAL" or "IFCFLOWMOVINGDEVICE"
++                    or "IFCFLOWSTORAGEDEVICE" or "IFCFLOWTREATMENTDEVICE" or "IFCENERGYCONVERSIONDEVICE"
++                    when a.Length == 8 && exactClassByProduct.TryGetValue(id, out string? exactClass):
++                    newType = exactClass;
++                    newArgs = args + ",$";
++                    break;
++
+                 default:
+                     if (a.Length == 8 && Ifc4NineArgProductClassesNeedingPredefinedType.Contains(type))
+                         newArgs = args + ",.NOTDEFINED.";
+diff --git a/src/RvtIO/Ifc/IfcExporter.Mesh.cs b/src/RvtIO/Ifc/IfcExporter.Mesh.cs
+index de6fc0c..065af56 100644
+--- a/src/RvtIO/Ifc/IfcExporter.Mesh.cs
++++ b/src/RvtIO/Ifc/IfcExporter.Mesh.cs
+@@ -6,8 +6,9 @@ namespace RvtIO.Ifc;
+ 
+ public partial class IfcExporter
+ {
+-    /// <summary>Level of detail of the face meshes for the export level (Low, the default, is 0.2).</summary>
+-    private static readonly double MeshLod = Environment.GetEnvironmentVariable("RVTIO_X_LOD") is { } xl ? double.Parse(xl, System.Globalization.CultureInfo.InvariantCulture) : 0.2;
++    /// <summary>Level of detail of the face meshes. Revit's Low level is 0.2: a chord may leave the surface by 18 mm, which makes
++    /// small fittings far too thin. 0.49 allows 0.6 mm; from 0.5 on the files grow several times.</summary>
++    private static readonly double MeshLod = Environment.GetEnvironmentVariable("RVTIO_X_LOD") is { } xl ? double.Parse(xl, System.Globalization.CultureInfo.InvariantCulture) : 0.49;
+ 
+     /// <summary>Axis-wise tolerance of the vertex comparator of the triangle sets, in feet.</summary>
+     private const double MeshVertexTolerance = 0.0005233832795;
+@@ -85,12 +86,15 @@ public partial class IfcExporter
+             var PointId = CreatePointCache(w, localFrame, offX, offY, offZ);
+ 
+             var faceIds = new List<int>();
+-            foreach (var mesh in meshes)
++            // the faces are joined along their common edges: a body has to be closed to have a volume
++            foreach (var mesh in new[] { MeshStitcher.Join(meshes) })
+             {
+                 var ids = mesh.Vertices.Select(v => PointId(Place(v))).ToArray();
+                 Func<int, int> pointId = index => ids[index];
+                 foreach (var triangle in mesh.Triangles)
+                 {
++                    // two corners that became one point: the neighbours on both sides close over the triangle
++                    if (ids[triangle[0]] == ids[triangle[1]] || ids[triangle[1]] == ids[triangle[2]] || ids[triangle[0]] == ids[triangle[2]]) continue;
+                     int loopId = w.Add("IFCPOLYLOOP", StepWriter.RefList(triangle, pointId));
+                     int boundId = w.Add("IFCFACEOUTERBOUND", $"#{loopId},.T.");
+                     faceIds.Add(w.Add("IFCFACE", StepWriter.RefList(boundId)));
+diff --git a/src/RvtIO/Ifc/IfcExporter.RevitParameters.cs b/src/RvtIO/Ifc/IfcExporter.RevitParameters.cs
+index 603dfed..73cec6f 100644
+--- a/src/RvtIO/Ifc/IfcExporter.RevitParameters.cs
++++ b/src/RvtIO/Ifc/IfcExporter.RevitParameters.cs
+@@ -16,6 +16,7 @@ public partial class IfcExporter
+         Volume,
+         Angle,
+         SiMeasure,
++        Celsius,
+     }
+ 
+     private readonly record struct SpecConversion(RevitSpecKind Kind, string MeasureName = "", int LengthExponent = 0);
+@@ -84,6 +85,28 @@ public partial class IfcExporter
+             ["autodesk.spec.aec.structural:surfaceAreaPerUnitLength"] = new(RevitSpecKind.SiMeasure, "IFCREAL", 1),
+             ["autodesk.spec.aec.structural:linearForceScale"] = new(RevitSpecKind.SiMeasure, "IFCREAL", 1),
+ 
++            ["autodesk.spec.aec.hvac:power"] = new(RevitSpecKind.SiMeasure, "IFCPOWERMEASURE", 2),
++            ["autodesk.spec.aec.energy:energy"] = new(RevitSpecKind.SiMeasure, "IFCENERGYMEASURE", 2),
++            ["autodesk.spec.aec.hvac:density"] = new(RevitSpecKind.SiMeasure, "IFCMASSDENSITYMEASURE", -3),
++            ["autodesk.spec.aec.electrical:temperature"] = new(RevitSpecKind.Celsius, "IFCTHERMODYNAMICTEMPERATUREMEASURE", 0),
++            ["autodesk.spec.aec.hvac:temperatureDifference"] = new(RevitSpecKind.SiMeasure, "IFCREAL", 0),
++            ["autodesk.spec.aec.piping:temperatureDifference"] = new(RevitSpecKind.SiMeasure, "IFCREAL", 0),
++            ["autodesk.spec.aec.electrical:temperatureDifference"] = new(RevitSpecKind.SiMeasure, "IFCREAL", 0),
++            ["autodesk.spec.aec.piping:mass"] = new(RevitSpecKind.SiMeasure, "IFCMASSMEASURE", 0),
++            ["autodesk.spec.aec.hvac:massPerTime"] = new(RevitSpecKind.SiMeasure, "IFCREAL", 0),
++            ["autodesk.spec.aec.piping:massPerTime"] = new(RevitSpecKind.SiMeasure, "IFCREAL", 0),
++            ["autodesk.spec.aec.electrical:frequency"] = new(RevitSpecKind.SiMeasure, "IFCFREQUENCYMEASURE", 0),
++            ["autodesk.spec.aec.structural:frequency"] = new(RevitSpecKind.SiMeasure, "IFCFREQUENCYMEASURE", 0),
++            ["autodesk.spec.aec.structural:period"] = new(RevitSpecKind.SiMeasure, "IFCTIMEMEASURE", 0),
++            ["autodesk.spec.aec.structural:velocity"] = new(RevitSpecKind.SiMeasure, "IFCLINEARVELOCITYMEASURE", 1),
++            ["autodesk.spec.aec.structural:acceleration"] = new(RevitSpecKind.SiMeasure, "IFCREAL", 1),
++            ["autodesk.spec.aec.structural:weight"] = new(RevitSpecKind.SiMeasure, "IFCFORCEMEASURE", 1),
++            ["autodesk.spec.aec.electrical:luminance"] = new(RevitSpecKind.SiMeasure, "IFCREAL", -2),
++            ["autodesk.spec.aec.electrical:apparentPowerDensity"] = new(RevitSpecKind.SiMeasure, "IFCREAL", 0),
++            ["autodesk.spec.aec.hvac:airFlowDividedByVolume"] = new(RevitSpecKind.SiMeasure, "IFCREAL", 0),
++            ["autodesk.spec.aec.hvac:powerPerFlow"] = new(RevitSpecKind.SiMeasure, "IFCREAL", -1),
++            ["autodesk.spec.aec.hvac:powerPerLength"] = new(RevitSpecKind.SiMeasure, "IFCREAL", 1),
++            ["autodesk.spec.aec.electrical:powerPerLength"] = new(RevitSpecKind.SiMeasure, "IFCREAL", 1),
+             ["autodesk.spec.aec.electrical:power"] = new(RevitSpecKind.SiMeasure, "IFCPOWERMEASURE", 2),
+             ["autodesk.spec.aec.electrical:wattage"] = new(RevitSpecKind.SiMeasure, "IFCPOWERMEASURE", 2),
+             ["autodesk.spec.aec.hvac:coolingLoad"] = new(RevitSpecKind.SiMeasure, "IFCPOWERMEASURE", 2),
+@@ -125,9 +148,10 @@ public partial class IfcExporter
+             ["autodesk.spec.aec.electrical:current"] = new(RevitSpecKind.SiMeasure, "IFCELECTRICCURRENTMEASURE", 0),
+             ["autodesk.spec.aec.electrical:luminousFlux"] = new(RevitSpecKind.SiMeasure, "IFCLUMINOUSFLUXMEASURE", 0),
+             ["autodesk.spec.aec.electrical:luminousIntensity"] = new(RevitSpecKind.SiMeasure, "IFCLUMINOUSINTENSITYMEASURE", 0),
+-            ["autodesk.spec.aec.electrical:colorTemperature"] = new(RevitSpecKind.SiMeasure, "IFCTHERMODYNAMICTEMPERATUREMEASURE", 0),
+-            ["autodesk.spec.aec.hvac:temperature"] = new(RevitSpecKind.SiMeasure, "IFCTHERMODYNAMICTEMPERATUREMEASURE", 0),
+-            ["autodesk.spec.aec.piping:temperature"] = new(RevitSpecKind.SiMeasure, "IFCTHERMODYNAMICTEMPERATUREMEASURE", 0),
++            // kelvin, while the temperature unit of the file is the degree Celsius: a plain number
++            ["autodesk.spec.aec.electrical:colorTemperature"] = new(RevitSpecKind.SiMeasure, "IFCREAL", 0),
++            ["autodesk.spec.aec.hvac:temperature"] = new(RevitSpecKind.Celsius, "IFCTHERMODYNAMICTEMPERATUREMEASURE", 0),
++            ["autodesk.spec.aec.piping:temperature"] = new(RevitSpecKind.Celsius, "IFCTHERMODYNAMICTEMPERATUREMEASURE", 0),
+             ["autodesk.spec.aec.structural:mass"] = new(RevitSpecKind.SiMeasure, "IFCMASSMEASURE", 0),
+             ["autodesk.spec.aec.structural:linearForce"] = new(RevitSpecKind.SiMeasure, "IFCLINEARFORCEMEASURE", 0),
+             ["autodesk.spec.aec.structural:weightPerUnitLength"] = new(RevitSpecKind.SiMeasure, "IFCLINEARFORCEMEASURE", 0),
+@@ -160,7 +184,7 @@ public partial class IfcExporter
+         ("IFCILLUMINANCEMEASURE", "ILLUMINANCEUNIT", "$,.LUX."),
+         ("IFCLUMINOUSFLUXMEASURE", "LUMINOUSFLUXUNIT", "$,.LUMEN."),
+         ("IFCLUMINOUSINTENSITYMEASURE", "LUMINOUSINTENSITYUNIT", "$,.CANDELA."),
+-        ("IFCTHERMODYNAMICTEMPERATUREMEASURE", "THERMODYNAMICTEMPERATUREUNIT", "$,.KELVIN."),
++        ("IFCTHERMODYNAMICTEMPERATUREMEASURE", "THERMODYNAMICTEMPERATUREUNIT", "$,.DEGREE_CELSIUS."),
+         ("IFCMASSMEASURE", "MASSUNIT", ".KILO.,.GRAM."),
+         ("IFCTIMEMEASURE", "TIMEUNIT", "$,.SECOND."),
+         ("IFCFREQUENCYMEASURE", "FREQUENCYUNIT", "$,.HERTZ."),
+@@ -270,6 +294,7 @@ public partial class IfcExporter
+             RevitSpecKind.Area => $"IFCAREAMEASURE({Real(value * FeetToMetres * FeetToMetres)})",
+             RevitSpecKind.Volume => $"IFCVOLUMEMEASURE({Real(value * FeetToMetres * FeetToMetres * FeetToMetres)})",
+             RevitSpecKind.Angle => $"IFCPLANEANGLEMEASURE({(currentProfile ? D17(value * (180.0 / Math.PI)) : D(value))})",
++            RevitSpecKind.Celsius => $"{conversion.MeasureName}({Real(Math.Round(value - 273.15, 9))})",
+             RevitSpecKind.SiMeasure => $"{conversion.MeasureName}({Real(ConvertInternalToSi(value, conversion.LengthExponent))})",
+             _ => null,
+         };
+diff --git a/src/RvtIO/Ifc/IfcExporter.RevitValues.cs b/src/RvtIO/Ifc/IfcExporter.RevitValues.cs
+new file mode 100644
+index 0000000..16a5cf7
+--- /dev/null
++++ b/src/RvtIO/Ifc/IfcExporter.RevitValues.cs
+@@ -0,0 +1,347 @@
++using System.Globalization;
++using RvtIO.BuiltIns;
++using RvtIO.Compact;
++using RvtIO.Lookup;
++using RvtIO.Model;
++using RvtIO.Parsing;
++
++namespace RvtIO.Ifc;
++
++/// <summary>The grouped Revit parameter sets as Revit shows them: the parameters of the element on the element, those of its type on the
++/// type object, references as names, list values as their text. A value that cannot be told is left out, never written as a number.</summary>
++public partial class IfcExporter
++{
++    private const int CategoryParameter = -1140362, CategoryParameterMt = -1140363, TypeIdParameter = -1002000, TypeNameParameter = -1002001,
++        FamilyNameParameter = -1002002, ElementTypeParameter = -1002050, ElementFamilyParameter = -1002051, FamilyAndTypeParameter = -1002052,
++        WorksetParameter = -1002053, FlowStatePipe = -1140209, StructuralMaterialParameter = -1005500, LengthParameter = -1004005,
++        ReferenceInsulationThickness = -1150431, IfcExportElement = -1019012, DesignOptionParameterText = -1013200, DesignOptionParameter = -1013201,
++        SillHeight = -1001361, ScheduleLevel = -1002062, FamilyLevel = -1001352, HostParameter = -1001363, OffsetFromHost = -1001364, ElevationFromLevel = -1001360, CalculatedSize = -1114240,
++        OverallSize = -1150434, PipeDiameter = -1140225, PipeOuterDiameter = -1140238, PipeInnerDiameter = -1140212, SectionNumber = -1114125,
++        MaximumSize = -1140284, RelativeRoughness = -1140210, PipeRoughness = -1140204,
++        FamilyHeight = -1010300, FamilyWidth = -1010301, FamilyThickness = -1010302, MinimumSize = -1140283, CoverDistance = -1013434,
++        StartOffset = -1114002, EndOffset = -1114003, ConduitOuterDiameter = -1140127, TrayHeight = -1140121, DuctHeight = -1114102, DuctDiameter = -1114103;
++
++    /// <summary>Revit's parameters for the elevations of an end: centre line, bottom, top, invert, obvert, bottom and top with insulation.</summary>
++    private static readonly int[] LowerEnd = [-1141021, -1141025, -1141024, -1141033, -1141031, -1141029, -1141028],
++        UpperEnd = [-1141020, -1141023, -1141022, -1141032, -1141030, -1141027, -1141026];
++
++    /// <summary>The program that made the file, for the file header.</summary>
++    public static string OriginatingSystem { get; set; } = "RvtIO";
++
++    /// <summary>Text of the list values that Revit's own export shows. A value outside this list is not written.</summary>
++    private static readonly Dictionary<(string Name, int Value), string> ListValues = new()
++    {
++        [("Vertical Justification", 0)] = "Middle", [("Horizontal Justification", 0)] = "Center",
++        [("Bend or Fitting", 1)] = "Bend", [("Bend or Fitting", 0)] = "Fitting",
++        [("Location Line", 0)] = "Wall Centerline", [("Location Line", 1)] = "Core Centerline", [("Location Line", 2)] = "Finish Face: Exterior",
++        [("Location Line", 3)] = "Finish Face: Interior", [("Location Line", 4)] = "Core Face: Exterior", [("Location Line", 5)] = "Core Face: Interior",
++        [("Cross-Section", 1)] = "Vertical", [("Structural Usage", 0)] = "Non-bearing", [("Structural Usage", 1)] = "Bearing",
++        [("Structural Usage", 2)] = "Shear", [("Structural Usage", 3)] = "Structural combined",
++        [("Circuit Naming", -7000012)] = "Panel Name", [("Flex Pattern", -1)] = "Undefined",
++    };
++
++    /// <summary>Results that Revit calculates when the model is open. The file holds 0 for them, which is not a result.</summary>
++    private static readonly HashSet<string> CalculatedValues = new(StringComparer.Ordinal)
++    {
++        "Velocity", "Friction", "Friction Factor", "Pressure Drop", "Reynolds Number", "Reynolds number", "Velocity Pressure", "Flow", "Loss Coefficient",
++    };
++
++    private static readonly HashSet<int> StructuralMaterialCategories =
++        [-2000011, -2000032, -2000035, -2001300, -2001320, -2001330, -2001327, -2000100, -2000120, -2000180, -2000151, -2001336];
++
++    private Dictionary<int, List<Element>>? _insulationByHost;
++    private IReadOnlyDictionary<int, Element>? _insulationSource;
++
++    private sealed record RevitProperty(string Group, string Name, string? Description, string Value, int ParameterId);
++
++    /// <summary>Writes the sets of an element. The type's own values are added only where the element gets no type object.</summary>
++    private void ExportShownPropertySets(StepWriter w, Element elem, int elemEntityId, int ownerHistId,
++        IReadOnlyDictionary<int, Element> elemById, string? familyAndType)
++    {
++        var properties = ShownProperties(elem, elemById, familyAndType, isType: false);
++        if (IsInsulationOrLining(elem) && ShownTypeOf(elem, elemById) is { } type)
++        {
++            var taken = properties.Select(p => p.Name).ToHashSet(StringComparer.Ordinal);
++            properties.AddRange(ShownProperties(type, elemById, TypeObjectNameParts(type, CurrentProfile).Full, isType: true)
++                .Where(p => !taken.Contains(p.Name)));
++        }
++        foreach (var (group, ids) in WriteShownProperties(w, properties))
++        {
++            int set = w.Add("IFCPROPERTYSET",
++                $"{S(IfcGuid.FromName($"pset:{elem.Id}:{group}"))},{R(ownerHistId)},{S(group)},$,{StepWriter.List(ids.Select(R))}");
++            w.Add("IFCRELDEFINESBYPROPERTIES",
++                $"{S(IfcGuid.FromName($"rel:pset:{elem.Id}:{group}"))},{R(ownerHistId)},$,$,{StepWriter.List(R(elemEntityId))},{R(set)}");
++        }
++    }
++
++    /// <summary>The HasPropertySets argument of a type object with the parameters of the type added.</summary>
++    private string AddShownTypeSets(StepWriter w, int ownerHistId, string hasPropertySets, Element type, string identityKey, string typeClass,
++        IReadOnlyDictionary<int, Element> elemById)
++    {
++        var sets = new List<string>();
++        foreach (var (group, ids) in WriteShownProperties(w, ShownProperties(type, elemById, TypeObjectNameParts(type, CurrentProfile).Full, isType: true)))
++            sets.Add(R(w.Add("IFCPROPERTYSET", $"{S(IfcGuid.FromName($"pset:type:{identityKey}:{typeClass}:{group}"))},{R(ownerHistId)},{S(group)},$,"
++                + StepWriter.List(ids.Select(R)))));
++        if (sets.Count == 0) return hasPropertySets;
++        return hasPropertySets.StartsWith('(') ? hasPropertySets[..^1] + "," + string.Join(",", sets) + ")" : StepWriter.List(sets);
++    }
++
++    private static List<(string Group, List<int> Ids)> WriteShownProperties(StepWriter w, List<RevitProperty> properties)
++    {
++        var result = new List<(string, List<int>)>();
++        foreach (var group in properties.GroupBy(p => p.Group).OrderBy(g => g.Key, StringComparer.Ordinal))
++        {
++            var ids = new List<int>();
++            foreach (var same in group.GroupBy(p => p.Name))
++            {
++                // Two parameters of one name: one property when they agree, otherwise each with its parameter id.
++                var values = same.DistinctBy(p => p.Value).ToList();
++                foreach (var p in values)
++                    ids.Add(w.Add("IFCPROPERTYSINGLEVALUE",
++                        $"{S(values.Count == 1 ? p.Name : $"{p.Name} [{p.ParameterId}]")},{(p.Description != null ? S(p.Description) : "$")},{p.Value},$"));
++            }
++            result.Add((group.Key, ids));
++        }
++        return result;
++    }
++
++    private List<RevitProperty> ShownProperties(Element elem, IReadOnlyDictionary<int, Element> elemById, string? familyAndType, bool isType)
++    {
++        var result = new List<RevitProperty>();
++        void Add(string group, string name, string? description, string? value, int id)
++        {
++            if (value == null) return;
++            if (RevitParameterUnits == IfcRevitParameterUnits.Ifc) _revitParameterMeasures.Add(value[..value.IndexOf('(')]);
++            result.Add(new RevitProperty(group, name, description, value, id));
++        }
++
++        int colon = familyAndType?.IndexOf(':') ?? -1;
++        string? family = colon > 0 ? familyAndType![..colon] : null, typeName = colon > 0 ? familyAndType![(colon + 1)..] : null;
++        if ((elem.ReadParameters.FirstOrDefault(p => p.Id == CategoryParameter)?.Value as int? ?? elem.CategoryId) is int category && EnglishCategoryNames.Get(category) is { } categoryName)
++            Add("Other", "Category", null, Text(categoryName), CategoryParameter);
++        if (isType)
++        {
++            if (family != null) Add("Other", "Family Name", null, Text(family), FamilyNameParameter);
++            if (typeName != null) Add("Identity Data", "Type Name", null, Text(typeName), TypeNameParameter);
++        }
++        else if (typeName != null)
++        {
++            Add("Other", "Family", null, Text(family), ElementFamilyParameter);
++            Add("Other", "Type", null, Text(typeName), ElementTypeParameter);
++            Add("Other", "Family and Type", null, Text(family + ": " + typeName), FamilyAndTypeParameter);
++            if (ShownTypeOf(elem, elemById) is { } type) Add("Other", "Type Id", null, Text(type.Id.ToString(CultureInfo.InvariantCulture)), TypeIdParameter);
++        }
++
++        bool isCurve = elem.CategoryId is -2008044 or -2008000 or -2008050 or -2008020 or -2008130 or -2008132 && !isType;
++        bool isInstance = !isType && elem.RootClassName == "FamilyInstance", covered = !isType && CoverOf(elem, elemById) != null;
++        double? Number(Element e, int id) => e.ReadParameters.FirstOrDefault(p => p.Id == id && p.HasRevitValue)?.Value as double?;
++        string? Length(double feet) => ConvertDoubleToIfcOrSi(feet, "autodesk.spec.aec:length", CurrentProfile);
++        var userEntries = _userParameters?.EntriesOf(elem) ?? [];
++        foreach (var p in elem.ReadParameters)
++        {
++            if (!p.HasRevitValue) continue;
++            if (p.Id >= 0)
++            {
++                // The list of the family and project parameters comes from the definitions in the file, see below.
++                if (_userParameters == null) Add("Other", UserName(p), null, StoredValue(p, null, elemById), p.Id);
++                continue;
++            }
++            if (p.Id is CategoryParameter or CategoryParameterMt or TypeNameParameter or FamilyNameParameter or ElementTypeParameter
++                or ElementFamilyParameter or FamilyAndTypeParameter or TypeIdParameter or WorksetParameter or FlowStatePipe or IfcExportElement
++                or DesignOptionParameterText or DesignOptionParameter)
++                continue;
++            // Only a family instance has a host. Revit does not show that of fittings and accessories in pipes, ducts, conduits and cable trays.
++            if (p.Id is HostParameter or OffsetFromHost && (!isInstance || elem.CategoryId is -2008049 or -2008055 or -2008010 or -2008016 or -2008128 or -2008126)) continue;
++            if (p.Id == SillHeight && elem.CategoryId is not (-2000023 or -2000014)) continue;
++            if (p.Id == ElevationFromLevel && isCurve || p.Id == SectionNumber && p.Value is int and 0) continue;
++            bool known = ApiParameterDefinitions.TryGet(p.Id, out string apiName, out int groupId, out string dataType);
++            var (name, description) = ResolveRevitParameterNameAndDescription(p, known, apiName, true, false, true);
++            if (p.Id == StructuralMaterialParameter && !(elem.CategoryId is int c && StructuralMaterialCategories.Contains(c))) continue;
++            if (CalculatedValues.Contains(name) && p.Value is double and 0) continue;
++            if (System.Text.RegularExpressions.Regex.IsMatch(name, "^([A-Z0-9]+(_[A-Z0-9]+)+|Param_.*)$") || name.EndsWith(" Survey", StringComparison.Ordinal) || name == "Roughness" && p.Value is int and < 0) continue;
++            string group = known && ((BuiltInParameterGroup)groupId).ToEnglishLabel(out string label) ? label : "Other";
++            // Sizes the reader takes from the shape of a family that has no such parameter.
++            if (p.Id is FamilyHeight or FamilyWidth or FamilyThickness && elem.CategoryId is not (-2000023 or -2000014 or -2000170 or -2000171)) continue;
++            if (p.Id == RelativeRoughness)
++            {
++                if (Number(elem, PipeRoughness) is double rough && Number(elem, PipeInnerDiameter) is double bore and > 0)
++                    Add(group, name, description, $"IFCREAL({D17(rough / bore)})", p.Id);
++                continue;
++            }
++            if (isCurve && name == "Level") name = "Reference Level";
++            // Revit shows the offset from the level that hosts the family. Without a hosting level the stored elevation is
++            // shown, but it can be an old one: it is kept only when the insertion point agrees with it.
++            if (p.Id == ElevationFromLevel && isInstance && Number(elem, OffsetFromHost) is double offset
++                && (elem.ReadParameters.Any(q => q.Id == HostParameter && q.Value is string host && host.StartsWith("Level : ", StringComparison.Ordinal))
++                    || Math.Abs(offset) > 1e-9 && !AgreesWithInsertionPoint(elem, p.Value as double?, elemById)))
++                Add(group, name, description, Length(offset), p.Id);
++            else if (p.Id == ReferenceInsulationThickness && covered)
++                Add(group, name, description, CoverThickness(elem) is double thickness ? Length(thickness)
++                    : p.Value is double and > 0 ? StoredValue(p, dataType, elemById) : null, p.Id);
++            else if (p.Id == CalculatedSize)
++                Add(group, name, description, Text(InProjectUnits(elem, ShownSize(elem, p.Value as string, covered))), p.Id);
++            else if (p.Id is MaximumSize or MinimumSize && elem.ReadParameters.Any(q => q.Id == CalculatedSize && q.Value as string == "n/a"))
++                continue;
++            else if (p.StorageType == StorageType.Integer && dataType.Length == 0)
++                Add(group, name, description, p.Value is int choice && ListValues.TryGetValue((name, choice), out string? shown) ? Text(shown) : null, p.Id);
++            else
++                Add(group, name, description, StoredValue(p, dataType, elemById), p.Id);
++        }
++        foreach (var entry in userEntries)
++        {
++            var d = entry.Definition;
++            if (entry.Value is not { } v || d.IsImage || !d.UserVisible) continue;
++            if (d.Storage == StorageType.Double && v.Number == 0 && CalculatedValues.Contains(d.Caption)) continue;
++            string? value = d.Storage switch
++            {
++                StorageType.String => Text(v.Text),
++                StorageType.Integer => d.IsYesNo ? (v.Integer != 0 ? "IFCBOOLEAN(.T.)" : "IFCBOOLEAN(.F.)") : $"IFCINTEGER({v.Integer.ToString(CultureInfo.InvariantCulture)})",
++                // Without a data type it is a family type; a record that is not one has another name than Revit shows.
++                StorageType.ElementId when d.Spec != null || elemById.GetValueOrDefault(v.ElementId)?.RootClassName == "FamilySymbol" =>
++                    Text(ShownName(v.ElementId, elemById, " : ")),
++                StorageType.Double when double.IsFinite(v.Number) => ConvertDoubleToIfcOrSi(v.Number, d.Spec, CurrentProfile),
++                _ => null,
++            };
++            Add(UserParameterCatalog.GroupLabelOf(d) is { } g && g != UserParameterCatalog.InvalidGroup ? g : "Other", d.Caption, null, value, d.Id);
++        }
++
++        if (isCurve && Number(elem, PipeOuterDiameter) is double outer && Number(elem, PipeInnerDiameter) is double inner && inner > 0 && outer > inner)
++            Add("Dimensions", "Wall Thickness", null, Length((outer - inner) / 2), -1140239);
++
++        if (!isType) AddEndElevations(elem, covered, Number, Length, Add);
++        if (!isType && !covered && elem.CategoryId is -2008049 or -2008010 or -2008055 or -2008016 or -2008050 or -2008020 && !result.Any(p => p.Name == "Insulation Thickness"))
++            Add("Insulation", "Insulation Thickness", null, Length(0), ReferenceInsulationThickness);
++
++        // Insulation has the length of the straight pipe or duct it covers. The file does not store it on the insulation.
++        if (!isType && IsInsulationOrLining(elem) && elem.SerializedOwningElementId is int hostId && elemById.TryGetValue(hostId, out var host)
++            && host.CategoryId is -2008044 or -2008000 or -2008050 or -2008020)
++        {
++            if (Number(elem, LengthParameter) == null && Number(host, LengthParameter) is double length)
++                Add("Dimensions", "Length", null, Length(length), LengthParameter);
++            if (elem.CategoryId != -2008124 && !result.Any(p => p.Name == "Insulation Thickness")
++                && (CoverThickness(host) ?? Number(host, ReferenceInsulationThickness)) is double cover and > 0)
++                Add("Mechanical", "Insulation Thickness", null, Length(cover), -1114117);
++        }
++        return result;
++    }
++
++    /// <summary>The elevations of both ends of a straight pipe, duct, conduit or cable tray above its reference level, as Revit shows them:
++    /// from the stored centre line and the stored size. The top and the bottom of a sloping cross section are nearer to the centre by the
++    /// cosine of the slope; at a vertical end they are the centre itself.</summary>
++    private static void AddEndElevations(Element elem, bool covered, Func<Element, int, double?> number, Func<double, string?> length,
++        Action<string, string, string?, string?, int> add)
++    {
++        bool pipe = elem.CategoryId == -2008044, duct = elem.CategoryId == -2008000, conduit = elem.CategoryId == -2008132, tray = elem.CategoryId == -2008130;
++        if (!(pipe || duct || conduit || tray) || number(elem, StartOffset) is not double start || number(elem, EndOffset) is not double end
++            || number(elem, LengthParameter) is not double run || run < 1e-6) return;
++        double? size = pipe ? number(elem, PipeOuterDiameter) : conduit ? number(elem, ConduitOuterDiameter) : tray ? number(elem, TrayHeight)
++            : number(elem, DuctHeight) ?? number(elem, DuctDiameter);
++        double rise = Math.Min(1, Math.Abs(end - start) / run), flat = rise > 1 - 1e-9 ? 0 : Math.Sqrt(1 - rise * rise);
++        double? cover = covered ? CoverThickness(elem) : 0;
++        foreach (var (name, centre, ids) in new[] { ("Lower End", Math.Min(start, end), LowerEnd), ("Upper End", Math.Max(start, end), UpperEnd) })
++        {
++            add("Constraints", name + " Centerline Elevation", null, length(centre), ids[0]);
++            if (size is not double full || full <= 0) continue;
++            double half = full / 2 * flat;
++            add("Constraints", name + " Bottom Elevation", null, length(centre - half), ids[1]);
++            add("Constraints", name + " Top Elevation", null, length(centre + half), ids[2]);
++            if (pipe && number(elem, PipeInnerDiameter) is double bore and > 0)
++            {
++                add("Constraints", name + " Invert Elevation", null, length(centre - bore / 2 * flat), ids[3]);
++                add("Constraints", name + " Obvert Elevation", null, length(centre + bore / 2 * flat), ids[4]);
++            }
++            if (!(pipe || duct) || cover is not double thickness) continue;
++            add("Insulation", name + " Bottom of Insulation Elevation", null, length(centre - half - thickness * flat), ids[5]);
++            add("Insulation", name + " Top of Insulation Elevation", null, length(centre + half + thickness * flat), ids[6]);
++        }
++    }
++
++    private string? StoredValue(Parameter p, string? dataType, IReadOnlyDictionary<int, Element> elemById) => p.StorageType switch
++    {
++        StorageType.Double when p.Value is double d && double.IsFinite(d) =>
++            ConvertDoubleToIfcOrSi(d, ResolveParameterSpec(p, dataType), CurrentProfile),
++        StorageType.String => Text(p.Value?.ToString()),
++        StorageType.Integer when p.Value is bool b => b ? "IFCBOOLEAN(.T.)" : "IFCBOOLEAN(.F.)",
++        StorageType.Integer when p.Value is int i => dataType == CompactValueRules.BoolSpec
++            ? i != 0 ? "IFCBOOLEAN(.T.)" : "IFCBOOLEAN(.F.)" : $"IFCINTEGER({i.ToString(CultureInfo.InvariantCulture)})",
++        StorageType.ElementId when p.Value is int id => Text(ShownName(id, elemById)),
++        _ => null,
++    };
++
++    /// <summary>True when an elevation from level (feet) puts the family where its insertion point is, within 1 mm.</summary>
++    private static bool AgreesWithInsertionPoint(Element elem, double? elevation, IReadOnlyDictionary<int, Element> elemById)
++    {
++        if (elevation is not { } feet || elem.Transform?.Origin is not { Length: 3 } origin) return false;
++        foreach (var p in elem.ReadParameters)
++            if (p.Id is ScheduleLevel or FamilyLevel && p.Value is int id && elemById.TryGetValue(id, out var level))
++                return Math.Abs(origin[2] - GetElevation(level) - feet) < 1 / 304.8;
++        return false;
++    }
++
++    /// <summary>The name of a referenced element, null when it has none or its record is only a parameter definition.</summary>
++    private static string? ShownName(int id, IReadOnlyDictionary<int, Element> elemById, string familySeparator = ": ")
++    {
++        if (id <= 0 || !elemById.TryGetValue(id, out var target)) return null;
++        string cls = target.RootClassName ?? "";
++        if (cls.StartsWith("ParamElem", StringComparison.Ordinal)) return null;
++        if (target.SerializedMaterialName is { Length: > 0 } material) return material;
++        if (cls == "CoverType" && target.ReadParameters.FirstOrDefault(p => p.Id == CoverDistance)?.Value is double distance)
++            return $"{target.Name} <{Math.Round(distance * 304.8, 2).ToString(CultureInfo.InvariantCulture)} mm>";
++        if (cls == "FamilySymbol") return target is { FamilyName.Length: > 0, Name.Length: > 0 } ? target.FamilyName + familySeparator + target.Name : null;
++        return target.ValidatedMepTypeName ?? target.ValidatedDuctTypeName ?? target.Name;
++    }
++
++    private static string? Text(string? value) =>
++        string.IsNullOrWhiteSpace(value) ? null : value.Length > 255 ? $"IFCTEXT({S(value)})" : $"IFCLABEL({S(value)})";
++
++    private string UserName(Parameter p) => ResolveRevitParameterNameAndDescription(p, false, "", true, false, true).Name;
++
++    private static Element? ShownTypeOf(Element elem, IReadOnlyDictionary<int, Element> elemById) =>
++        MepCurveType(elem, elemById)
++        ?? (elem.FamilyTypeId > 0 && elem.FamilyTypeId != elem.Id ? elemById.GetValueOrDefault(elem.FamilyTypeId) : null)
++        ?? (elem.TypeId > 0 && elem.TypeId != elem.Id ? elemById.GetValueOrDefault(elem.TypeId) : null);
++
++    private static bool IsInsulationOrLining(Element elem) => elem.CategoryId is -2008122 or -2008123 or -2008124;
++
++    /// <summary>The insulation or lining element on a pipe, duct or fitting.</summary>
++    private Element? CoverOf(Element host, IReadOnlyDictionary<int, Element> elemById)
++    {
++        if (!ReferenceEquals(_insulationSource, elemById))
++        {
++            _insulationSource = elemById;
++            _insulationByHost = elemById.Values.Where(e => IsInsulationOrLining(e) && e.SerializedOwningElementId is > 0)
++                .GroupBy(e => e.SerializedOwningElementId!.Value).ToDictionary(g => g.Key, g => g.ToList());
++        }
++        return _insulationByHost!.GetValueOrDefault(host.Id)?[0];
++    }
++
++    /// <summary>Insulation thickness of a round pipe in feet, from its overall and nominal diameter. The file stores 0 on the pipe.</summary>
++    private static double? CoverThickness(Element host)
++    {
++        if (host.ReadParameters.FirstOrDefault(p => p.Id == OverallSize)?.Value is not string overall
++            || host.ReadParameters.FirstOrDefault(p => p.Id == PipeDiameter)?.Value is not double diameter
++            || System.Text.RegularExpressions.Regex.Match(overall, @"^\u00F8?(\d+(\.\d+)?) mm\u00F8?$") is not { Success: true } match) return null;
++        double thickness = (double.Parse(match.Groups[1].Value, CultureInfo.InvariantCulture) / 304.8 - diameter) / 2;
++        return thickness > 0 ? thickness : null;
++    }
++
++    /// <summary>The size as the project shows it. The stored text always has the unit; a project can be set to show sizes without one.</summary>
++    private string? InProjectUnits(Element elem, string? size)
++    {
++        bool duct = elem.CategoryId is -2008000 or -2008010 or -2008016 or -2008020 or -2008013;
++        bool pipe = elem.CategoryId is -2008044 or -2008049 or -2008055 or -2008050;
++        return size != null && ((duct ? _ductSizeSymbol : pipe ? _pipeSizeSymbol : null) is "") ? size.Replace(" mm", "") : size;
++    }
++
++    private string? _pipeSizeSymbol, _ductSizeSymbol;
++
++    /// <summary>The size without its insulation. The stored text of an insulated element is the overall size.</summary>
++    private static string? ShownSize(Element elem, string? stored, bool covered)
++    {
++        if (stored is null or "n/a") return null;
++        if (!covered) return stored;
++        if (elem.ReadParameters.FirstOrDefault(p => p.Id == PipeDiameter)?.Value is double diameter && stored.StartsWith('\u00F8') && stored.EndsWith(" mm", StringComparison.Ordinal))
++            return "\u00F8" + Math.Round(diameter * 304.8, 2).ToString(CultureInfo.InvariantCulture) + " mm";
++        return elem.ReadParameters.FirstOrDefault(p => p.Id == OverallSize)?.Value as string == stored ? null : stored;
++    }
++}
+diff --git a/src/RvtIO/Ifc/IfcExporter.cs b/src/RvtIO/Ifc/IfcExporter.cs
+index 73c4f43..236fef6 100644
+--- a/src/RvtIO/Ifc/IfcExporter.cs
++++ b/src/RvtIO/Ifc/IfcExporter.cs
+@@ -564,6 +564,7 @@ public partial class IfcExporter
+     {
+         ValidateRoomExportPhase(info);
+         _userParameters = info.UserParameters;
++        (_pipeSizeSymbol, _ductSizeSymbol) = (info.PipeSizeSymbol, info.DuctSizeSymbol);
+         _revitParameterMeasures.Clear();
+         _geometryUndecoded = info.GeometryUndecoded;
+         _exportedElementQualities.Clear();
+@@ -1914,6 +1915,8 @@ public partial class IfcExporter
+             if ((CurrentProfile || elem.CategoryId != -2000011) && typeElementIds.Contains(elem.Id)
+                 && !ProductRules.HasProjectPhaseReference(elem) && !transformOnlyFamily)
+             { Skip(elem, "type-element"); continue; }
++            // A family type that no element uses is still a type, not a placed element.
++            if (CurrentProfile && elem.RootClassIs("FamilySymbol")) { Skip(elem, "type-element"); continue; }
+ 
+             if (IsNonPhysicalCategory(elem.Category)) { Skip(elem, "non-physical-category"); continue; }
+ 
+@@ -4646,6 +4649,7 @@ public partial class IfcExporter
+                     // cuts.
+                 }
+                 else if (OthersCurrentDirectBodyApplies(ifcType, elem)
++                    && !(IsInsulationOrLining(elem) && TryGetExactCircularExtrusion(geoForBrep, out _))
+                     && TryCreateOthersCurrentProductSweptSolid(
+                         w, geoForBrep, bodySubCtxId, OthersCurrentAxesZ,
+                         OthersCurrentProfileName(ResolveProductFamilyAndTypeName(
+@@ -4833,6 +4837,10 @@ public partial class IfcExporter
+             string elemTypeName = ResolveProductFamilyAndTypeName(
+                 elem, ifcType, elemById, elementIdOccurrenceCounts, CurrentProfile);
+             string elemName = elemTypeName.Length == 0 ? elem.Id.ToString() : $"{elemTypeName}:{elem.Id}";
++            // Electrical equipment is named by its panel name, as in Revit's own export: "Family:DB-1:id".
++            if (CurrentProfile && elem.CategoryId == -2001040 && elemTypeName.IndexOf(':') is > 0 and int familyEnd
++                && elem.ReadParameters.FirstOrDefault(p => p.Id == -1140078 && p.HasRevitValue)?.Value is string { Length: > 0 } panelName)
++                elemName = $"{elemTypeName[..familyEnd]}:{panelName}:{elem.Id}";
+             if (CurrentProfile && IsRunLengthRuleCurrent(elem, ifcType, elemById, elementIdOccurrenceCounts)
+                 && RunLengthTreadsCurrent(elem, elemById, stairRuns) is int lengthTreads)
+                 LengthRuleRunsCurrent[elem.Id] = lengthTreads;
+@@ -5213,7 +5221,10 @@ public partial class IfcExporter
+             // Raw Revit parameters are intentionally opt-in.
+             if (EffectiveIncludeRevitPropertySets && elem.ReadParameters.Count > 0)
+             {
+-                ExportPropertySets(w, elem, elemEntityId, ownerHistId, elemById);
++                if (RevitParameterGroups && RevitParameterUnits == IfcRevitParameterUnits.Ifc)
++                    ExportShownPropertySets(w, elem, elemEntityId, ownerHistId, elemById, elemTypeName);
++                else
++                    ExportPropertySets(w, elem, elemEntityId, ownerHistId, elemById);
+             }
+ 
+             GeometryQualityClass emittedQuality = shapeId <= 0 && rampPartBodies == null
+@@ -5342,7 +5353,12 @@ public partial class IfcExporter
+                 ExportCurtainWallCommonPropertySet(w, parent, type, entity, ownerHistId, propertySingleValueIds);
+             }
+             if (EffectiveIncludeRevitPropertySets && parent.ReadParameters.Count > 0)
+-                ExportPropertySets(w, parent, entity, ownerHistId, elemById);
++            {
++                if (RevitParameterGroups && RevitParameterUnits == IfcRevitParameterUnits.Ifc)
++                    ExportShownPropertySets(w, parent, entity, ownerHistId, elemById, parentTypeName);
++                else
++                    ExportPropertySets(w, parent, entity, ownerHistId, elemById);
++            }
+             if (pending.CountedSuppressed)
+             {
+                 skippedCount--;
+@@ -6127,7 +6143,7 @@ public partial class IfcExporter
+         int unnamedMaterialIfcId = 0;
+         int EnsureUnnamedMaterial() =>
+             unnamedMaterialIfcId != 0 ? unnamedMaterialIfcId
+-                : unnamedMaterialIfcId = w.Add("IFCMATERIAL", S(CurrentProfile ? " <Unnamed>" : "<Unnamed>"));
++                : unnamedMaterialIfcId = w.Add("IFCMATERIAL", S("<Unnamed>"));
+ 
+         // Layers of a host object (wall, floor, ceiling, roof) come from the compound structure of
+         // its own type (HostObjAttr, native record) when the type is bound exactly; the legacy
+@@ -6577,6 +6593,8 @@ public partial class IfcExporter
+         // without one.
+         int? SystemTypeMaterialId(Element product)
+         {
++            // A fitting, valve or device has the material of its own family, not the one of the system it belongs to.
++            if (product.RootClassName == "FamilyInstance") return null;
+             int systemTypeId = ResolveTypeKeySystemTypeId(product, product);
+             if (systemTypeId <= 0 || !elemById.TryGetValue(systemTypeId, out var systemType)) return null;
+             foreach (var parameter in systemType.ReadParameters)
+@@ -6869,7 +6887,9 @@ public partial class IfcExporter
+         }
+         var exactTypeGuids = WriteTypeObjectsAndRelDefinesByTypeCoreForSchema(
+             w, ownerHistId, elemById, typedProducts, propertySingleValueIds,
+-            registeredTypeCommonValues, CurrentProfile, _resolvedConfig.Schema);
++            registeredTypeCommonValues, CurrentProfile, _resolvedConfig.Schema,
++            EffectiveIncludeRevitPropertySets && RevitParameterGroups && RevitParameterUnits == IfcRevitParameterUnits.Ifc
++                ? (sets, type, key, typeClass) => AddShownTypeSets(w, ownerHistId, sets, type, key, typeClass, elemById) : null);
+         // The sub-elements of a curtain wall are exported inside the call of the wall
+         // (the curtain-wall export), in the order of its grid, and share the material state of the
+         // body export.
+@@ -8853,6 +8873,7 @@ public partial class IfcExporter
+     /// </summary>
+     private static bool CircularExtrusionBodyApplies(string ifcType, Element element) =>
+         ifcType == "IFCCOLUMN"
++        || ifcType == "IFCCOVERING" && IsInsulationOrLining(element)
+         || ifcType == "IFCFLOWSEGMENT" && element.CategoryId is not (-2008020 or -2008050)
+         || ifcType == "IFCSLAB" && element.CategoryId == -2001300;
+ 
+@@ -63568,6 +63589,8 @@ public partial class IfcExporter
+     internal static bool IsIfcElementSubclassProduct(string ifcType) => ifcType switch
+     {
+         "IFCBEAM" or "IFCBUILDINGELEMENTPROXY" or "IFCCOLUMN" or "IFCCOVERING"
++            // The IFC4 classes of electrical fixtures, electrical equipment and lighting devices (MapCategoryToIfcTypeForSchema).
++            or "IFCOUTLET" or "IFCELECTRICDISTRIBUTIONBOARD" or "IFCSWITCHINGDEVICE"
+             or "IFCCURTAINWALL" or "IFCDISTRIBUTIONFLOWELEMENT" or "IFCDOOR"
+             or "IFCFLOWCONTROLLER" or "IFCFLOWFITTING" or "IFCFLOWSEGMENT" or "IFCFLOWTERMINAL"
+             or "IFCFOOTING" or "IFCFURNISHINGELEMENT" or "IFCMEMBER" or "IFCOPENINGELEMENT"
+@@ -67771,7 +67794,7 @@ public partial class IfcExporter
+         Dictionary<int, (int entityId, int placementId, string ifcType)> exportedProducts,
+         Dictionary<(string PropertyName, string ValueExpr), int> propertySingleValueIds,
+         IReadOnlyDictionary<int, bool?> componentTypeIsExternalValues, bool currentProfile,
+-        IfcSchema schema)
++        IfcSchema schema, Func<string, Element, string, string, string>? addRevitSets = null)
+     {
+         var exactTypeGuids = new Dictionary<int, string>();
+         var firstInstanceIfcType = new Dictionary<(int typeId, int symbolId, string typeClass, int ownerId, int systemTypeId), string>();
+@@ -68004,6 +68027,7 @@ public partial class IfcExporter
+                 : BuildTypeHasPropertySets(
+                     w, ownerHistId, typeClass, typeElem, propertySingleValueIds,
+                     componentTypeIsExternalValues, identityKey);
++            if (addRevitSets != null) hasPropertySetsArg = addRevitSets(hasPropertySetsArg, typeElem, identityKey, typeClass);
+ 
+             int typeEntityId;
+             if (typeClass is "IFCDOORSTYLE" or "IFCWINDOWSTYLE")
+diff --git a/src/RvtIO/Ifc/StepWriter.cs b/src/RvtIO/Ifc/StepWriter.cs
+index ca8ae7c..2a5532c 100644
+--- a/src/RvtIO/Ifc/StepWriter.cs
++++ b/src/RvtIO/Ifc/StepWriter.cs
+@@ -101,7 +101,7 @@ internal class StepWriter
+         w.WriteLine("ISO-10303-21;");
+         w.WriteLine("HEADER;");
+         w.WriteLine($"FILE_DESCRIPTION(('{Escape(description)}'),'2;1');");
+-        w.WriteLine($"FILE_NAME('{Escape(fileName)}','{now}',(''),('{Escape(organization)}'),'{Escape(application)}','RvtIO','');");
++        w.WriteLine($"FILE_NAME('{Escape(fileName)}','{now}',(''),('{Escape(organization)}'),'{Escape(application)}','{Escape(IfcExporter.OriginatingSystem)}','');");
+         w.WriteLine($"FILE_SCHEMA(('{schema}'));");
+         w.WriteLine("ENDSEC;");
+         w.WriteLine("DATA;");
+diff --git a/src/RvtIO/Model/RevitFileInfo.cs b/src/RvtIO/Model/RevitFileInfo.cs
+index dfb486d..33289a5 100644
+--- a/src/RvtIO/Model/RevitFileInfo.cs
++++ b/src/RvtIO/Model/RevitFileInfo.cs
+@@ -470,6 +470,10 @@ namespace RvtIO.Model
+         [System.Text.Json.Serialization.JsonIgnore]
+         internal string? SerializedLengthUnit { get; set; }
+ 
++        /// <summary>The unit symbol the project shows with pipe sizes and with duct sizes: empty when it shows none, null when the file does not tell.</summary>
++        internal string? PipeSizeSymbol { get; set; }
++        internal string? DuctSizeSymbol { get; set; }
++
+         /// <summary>Why <see cref="SerializedLengthUnit"/> is null; null when it is set.</summary>
+         [System.Text.Json.Serialization.JsonIgnore]
+         internal string? SerializedLengthUnitIssue { get; set; }
+diff --git a/src/RvtIO/Parsing/ElementBuilder.cs b/src/RvtIO/Parsing/ElementBuilder.cs
+index ee6c76e..4338126 100644
+--- a/src/RvtIO/Parsing/ElementBuilder.cs
++++ b/src/RvtIO/Parsing/ElementBuilder.cs
+@@ -3247,7 +3247,10 @@ internal static partial class ElementBuilder
+             int systemId = connectors[0].System;
+             if (systemId > 0 && lookup.System(systemId) is { } system)
+             {
+-                SetParam(e, -1140324, "RBS_SYSTEM_NAME_PARAM", StorageType.String, system.Name);
++                // a curve between two systems belongs to both: Revit lists their names
++                var ownSystems = connectors.Select(c => c.System).Where(id => id > 0).Distinct().Select(lookup.System).ToList();
++                SetParam(e, -1140324, "RBS_SYSTEM_NAME_PARAM", StorageType.String, ownSystems.All(s => s != null)
++                    ? string.Join(", ", ownSystems.Select(s => s!.Value.Name).Distinct().Order(StringComparer.Ordinal)) : system.Name);
+                 SetParam(e, typeParam, typeParamName, StorageType.ElementId, system.TypeId);
+                 var type = lookup.SystemType(system.TypeId);
+                 if (type.BasicType is int systemBasic
+@@ -3411,6 +3414,9 @@ internal static partial class ElementBuilder
+             if (text == null) return;
+             if (texts.Count == 0 || texts[^1] != text) texts.Add(text);
+         }
++        // Revit adds the kind of an electrical connector ("Power", "Communication"), which the file does not hold with the connector: an incomplete
++        // text would be wrong
++        if (np.Fields.ContainsKey("2380#0:m_idDownstreamCircuit")) return;
+         SetParam(e, -1140325, "RBS_SYSTEM_CLASSIFICATION_PARAM", StorageType.String, string.Join(",", texts));
+     }
+ 
+@@ -10252,6 +10258,11 @@ internal static partial class ElementBuilder
+         if (edits != null) edits.Add(Apply);
+         else foreach (var e in ElementsWithParameterEdits(rvtInfo.Elements, state.ArchiveSceneParameters)) Apply(e);
+ 
++        bool HoldsValuesOf(Element e, uint symbol) =>
++            e.RootClassIs("FamilyInstance") && elementsById.TryGetValue(e.TypeId, out var own)
++            && (!elementsById.TryGetValue((int)symbol, out var other)
++                || !string.IsNullOrEmpty(own.FamilyName) && other.FamilyName == own.FamilyName && other.Name == own.Name);
++
+         uint CollectFamilySymbolCandidates(Element e)
+         {
+             doubleSymbols.Clear();
+@@ -10273,6 +10284,9 @@ internal static partial class ElementBuilder
+                     if (id <= 0 || id == e.Id || (uint)id == type) continue;
+                     uint symbol = (uint)id;
+                     if (!available.TryGetValue(symbol, out var kinds) || !seen.Add(symbol)) continue;
++                    // Only the symbol an instance keeps for itself holds its values: another type an element names (a fitting of
++                    // the routing preferences, a nested family) does not.
++                    if (!HoldsValuesOf(e, symbol)) continue;
+                     if ((kinds & FamilySymbolValues.Doubles) != 0) doubleSymbols.Add(symbol);
+                     if ((kinds & FamilySymbolValues.Strings) != 0) stringSymbols.Add(symbol);
+                     if ((kinds & FamilySymbolValues.Integers) != 0) integerSymbols.Add(symbol);
+@@ -10866,9 +10880,10 @@ internal static partial class ElementBuilder
+                 EnsureBipOrFixNull(e, -1005500, "STRUCTURAL_MATERIAL_PARAM", StorageType.ElementId, materialId.Value, -2000700);
+             if (coverTypeId.HasValue)
+             {
++                bool flat = e.CategoryId is -2000032 or -2001300; // floors and foundation slabs have a top and a bottom face
+                 EnsureBipOrFixNull(e, -1013437, "CLEAR_COVER_OTHER", StorageType.ElementId, coverTypeId.Value, -2009014);
+-                EnsureBipOrFixNull(e, -1013435, "CLEAR_COVER_EXTERIOR", StorageType.ElementId, coverTypeId.Value, -2009014);
+-                EnsureBipOrFixNull(e, -1013436, "CLEAR_COVER_INTERIOR", StorageType.ElementId, coverTypeId.Value, -2009014);
++                EnsureBipOrFixNull(e, flat ? -1013438 : -1013435, flat ? "CLEAR_COVER_TOP" : "CLEAR_COVER_EXTERIOR", StorageType.ElementId, coverTypeId.Value, -2009014);
++                EnsureBipOrFixNull(e, flat ? -1013439 : -1013436, flat ? "CLEAR_COVER_BOTTOM" : "CLEAR_COVER_INTERIOR", StorageType.ElementId, coverTypeId.Value, -2009014);
+             }
+             if (fillPatternId.HasValue)
+                 EnsureBipOrFixNull(e, -1002106, "COARSE_SCALE_FILL_PATTERN_ID_PARAM", StorageType.ElementId, fillPatternId.Value);
+diff --git a/src/RvtIO/Parsing/GRepParserV2.cs b/src/RvtIO/Parsing/GRepParserV2.cs
+index d02208f..79c5b87 100644
+--- a/src/RvtIO/Parsing/GRepParserV2.cs
++++ b/src/RvtIO/Parsing/GRepParserV2.cs
+@@ -6224,6 +6224,54 @@ internal static partial class GRepParserV2
+         double Du, double Dv, double LengthSquared,
+         double MinU, double MaxU, double MinV, double MaxV);
+ 
++    /// <summary>
++    /// The trim edges of a face in equal bands of u, for faces with so many edges that a look at each of them for every vertex takes minutes.
++    /// </summary>
++    private sealed class TrimChordBands
++    {
++        private const int FewestEdges = 64;
++        private readonly double low, width;
++        private readonly int[][] edges;
++
++        private TrimChordBands(double low, double width, int[][] edges) => (this.low, this.width, this.edges) = (low, width, edges);
++
++        /// <summary>Null for a face with few edges, with a coordinate that is not a number, or whose edges mostly run through all bands.</summary>
++        internal static TrimChordBands? For(TrimChordProjection[] projections, double edgeScale)
++        {
++            if (projections.Length < FewestEdges || !IsFinite(edgeScale)) return null;
++            double low = double.PositiveInfinity, high = double.NegativeInfinity;
++            foreach (ref readonly var projection in projections.AsSpan())
++            {
++                if (!IsFinite(projection.MinU) || !IsFinite(projection.MaxU) || !IsFinite(projection.MinV) || !IsFinite(projection.MaxV)) return null;
++                low = Math.Min(low, projection.MinU);
++                high = Math.Max(high, projection.MaxU);
++            }
++            // Eight times the distance at which an edge can still win.
++            double margin = 1024 * 2.2204460492503131e-16 * edgeScale;
++            low -= 2 * margin;
++            high += 2 * margin;
++            int count = Math.Min(projections.Length, 4096);
++            double width = (high - low) / count;
++            if (!(width > 0) || !IsFinite(width)) return null;
++            var lists = new List<int>?[count];
++            long entries = 0;
++            for (int index = 0; index < projections.Length; index++)
++            {
++                int first = Math.Clamp((int)((projections[index].MinU - margin - low) / width) - 1, 0, count - 1);
++                int last = Math.Clamp((int)((projections[index].MaxU + margin - low) / width) + 1, 0, count - 1);
++                if ((entries += last - first + 1) > 64L * projections.Length) return null;
++                for (int band = first; band <= last; band++) (lists[band] ??= []).Add(index);
++            }
++            return new(low, width, Array.ConvertAll(lists, list => list?.ToArray() ?? []));
++        }
++
++        internal ReadOnlySpan<int> Near(double u)
++        {
++            double band = (u - low) / width;
++            return band >= 0 && band < edges.Length ? edges[(int)band] : default;
++        }
++    }
++
+     internal static Func<double, double, double[]> TrimBoundaryEvaluator(
+         IReadOnlyList<(double U1, double V1, double U2, double V2)> authoredEdges,
+         Func<double, double, double[]> evaluate,
+@@ -6247,13 +6295,14 @@ internal static partial class GRepParserV2
+         // The two ends of a trim edge are the same two points for every vertex that lies on the edge, and a strip of a pipe
+         // has every corner of every cell on one: each end is evaluated when it is first asked for, and only read after.
+         var ends = worldBoundary == null ? new (double[]? First, double[]? Second)[edges.Length] : null;
+-        return (u, v) => EvaluateTrimBoundaryChord(u, v, projections, evaluate, worldBoundary, edgeScale, ends);
++        var bands = TrimChordBands.For(projections, edgeScale);
++        return (u, v) => EvaluateTrimBoundaryChord(u, v, projections, evaluate, worldBoundary, edgeScale, ends, bands);
+     }
+ 
+     private static double[] EvaluateTrimBoundaryChord(double u, double v,
+         TrimChordProjection[] projections,
+         Func<double, double, double[]> evaluate, IReadOnlyList<(double[] First, double[] Second)>? worldBoundary,
+-        double edgeScale, (double[]? First, double[]? Second)[]? ends)
++        double edgeScale, (double[]? First, double[]? Second)[]? ends, TrimChordBands? bands = null)
+     {
+         const double toleranceFactor = 128 * 2.2204460492503131e-16;
+         double scale = Math.Max(edgeScale, Math.Max(Math.Abs(u), Math.Abs(v)));
+@@ -6262,8 +6311,13 @@ internal static partial class GRepParserV2
+         double maxDistanceSquared = maxTolerance * maxTolerance;
+         int bestEdge = -1;
+         double bestDistanceSquared = double.PositiveInfinity;
+-        for (int edgeIndex = 0; edgeIndex < projections.Length; edgeIndex++)
++        // Only the edges near u can hold the point. They come in their order, so the same edge wins as when all are read.
++        bool banded = bands != null && scale == edgeScale;
++        var near = banded ? bands!.Near(u) : default;
++        int candidates = banded ? near.Length : projections.Length;
++        for (int candidate = 0; candidate < candidates; candidate++)
+         {
++            int edgeIndex = banded ? near[candidate] : candidate;
+             ref readonly var projection = ref projections[edgeIndex];
+             if (useBounds && (Outside(u, projection.MinU, projection.MaxU, maxDistanceSquared)
+                 || Outside(v, projection.MinV, projection.MaxV, maxDistanceSquared)))
+@@ -6883,7 +6937,10 @@ internal static partial class GRepParserV2
+         {
+             var trimRings = rings.Select(ring => ring.Select(point =>
+                 new[] { point[0], point[1] }).ToList()).ToList();
+-            sourcePolygons = TriangulateTrimRegions(trimRings, out bool outOfBudget);
++            bool outOfBudget;
++            sourcePolygons = trimRings.Sum(ring => ring.Count) < TrimRegionCache.SmallestFace
++                ? TriangulateTrimRegions(trimRings, out outOfBudget)
++                : TrimRegionCache.Get(trimRings, out outOfBudget, () => (TriangulateTrimRegions(trimRings, out bool exceeded), exceeded));
+             if (outOfBudget)
+             {
+                 // Valid loops can be adversarial for the triangulation; the face is left out and counted rather than drawn
+diff --git a/src/RvtIO/Parsing/TrimRegionCache.cs b/src/RvtIO/Parsing/TrimRegionCache.cs
+new file mode 100644
+index 0000000..e055f43
+--- /dev/null
++++ b/src/RvtIO/Parsing/TrimRegionCache.cs
+@@ -0,0 +1,75 @@
++using System.Collections.Concurrent;
++
++namespace RvtIO.Parsing;
++
++/// <summary>
++/// Keeps the triangles of large trimmed faces. A block is decoded more than once while a model is read (when it is found, for each detail
++/// level, and when its element is built), and a perforated face takes most of a minute each time. The same loops, to the last bit, give the
++/// same triangles, so they are cut once. Every caller gets its own copy.
++/// </summary>
++internal static class TrimRegionCache
++{
++    /// <summary>Faces with fewer vertices are cut faster than they are looked up and copied.</summary>
++    internal const int SmallestFace = 400;
++    private const long MostValues = 40_000_000;
++
++    private static readonly ConcurrentDictionary<Key, Lazy<(List<List<double[]>>? Triangles, bool OutOfBudget)>> Faces = new();
++    private static long values;
++
++    internal static List<List<double[]>>? Get(IReadOnlyList<List<double[]>> rings, out bool outOfBudget,
++        Func<(List<List<double[]>>? Triangles, bool OutOfBudget)> cut)
++    {
++        var key = Key.Of(rings);
++        if (key == null || !Faces.ContainsKey(key) && Interlocked.Read(ref values) > MostValues)
++        {
++            (var direct, outOfBudget) = cut();
++            return direct;
++        }
++        var face = Faces.GetOrAdd(key, _ =>
++            new Lazy<(List<List<double[]>>? Triangles, bool OutOfBudget)>(() =>
++            {
++                var result = cut();
++                Interlocked.Add(ref values, key.Length + (result.Triangles?.Sum(polygon => 2L * polygon.Count) ?? 0));
++                return result;
++            }));
++        (var triangles, outOfBudget) = face.Value;
++        return triangles?.Select(polygon => polygon.Select(point => (double[])point.Clone()).ToList()).ToList();
++    }
++
++    private sealed class Key : IEquatable<Key>
++    {
++        private readonly long[] bits;
++        private readonly int hash;
++
++        private Key(long[] bits)
++        {
++            this.bits = bits;
++            var code = new HashCode();
++            foreach (long value in bits) code.Add(value);
++            hash = code.ToHashCode();
++        }
++
++        internal int Length => bits.Length;
++
++        /// <summary>The number of points of every loop and the bits of every coordinate. Null for a point without two coordinates.</summary>
++        internal static Key? Of(IReadOnlyList<List<double[]>> rings)
++        {
++            var bits = new List<long>();
++            foreach (var ring in rings)
++            {
++                bits.Add(ring.Count);
++                foreach (var point in ring)
++                {
++                    if (point.Length != 2) return null;
++                    bits.Add(BitConverter.DoubleToInt64Bits(point[0]));
++                    bits.Add(BitConverter.DoubleToInt64Bits(point[1]));
++                }
++            }
++            return new Key(bits.ToArray());
++        }
++
++        public bool Equals(Key? other) => other != null && hash == other.hash && bits.AsSpan().SequenceEqual(other.bits);
++        public override bool Equals(object? other) => Equals(other as Key);
++        public override int GetHashCode() => hash;
++    }
++}
+diff --git a/src/RvtIO/RvtFileReader.cs b/src/RvtIO/RvtFileReader.cs
+index 6e3ca56..e38063d 100644
+--- a/src/RvtIO/RvtFileReader.cs
++++ b/src/RvtIO/RvtFileReader.cs
+@@ -1475,6 +1475,9 @@ public partial class RvtFileReader
+         rvtInfo.SerializedDocumentGuid = state.DocumentDetachGuid;
+         ReadCompactFormatSettings(rvtInfo, state);
+         var lengthOptions = state.OwnDocumentLengthUnitOptions(out string? lengthUnitIssue);
++        string? SizeSymbol(string spec) => lengthOptions?.Value.Options.FirstOrDefault(option => option.Spec.StartsWith(spec, StringComparison.Ordinal))?.Symbol;
++        rvtInfo.PipeSizeSymbol = SizeSymbol("autodesk.spec.aec.piping:pipeSize-");
++        rvtInfo.DuctSizeSymbol = SizeSymbol("autodesk.spec.aec.hvac:ductSize-");
+         rvtInfo.SerializedLengthUnit = state.WideLengthUnit
+             ?? (lengthOptions == null ? null : ProjectLengthUnits.StoredLengthUnit(lengthOptions.Value, out lengthUnitIssue));
+         if (rvtInfo.SerializedLengthUnit == null)
+@@ -2689,7 +2692,7 @@ public partial class RvtFileReader
+         if (PagedGzipStream.Read(root, "Global", "ElemTable") is not { } elemTable || ElemTableLayout.TryParse(elemTable, schema!) is not { } rows)
+         { diag?.WriteLine("Record routing: not applied (ElemTable does not decode by the schema)"); return null; }
+         if (PagedGzipStream.Read(root, "Global", "DocumentIncrementTable") is not { } incrementBytes
+-            || DocumentIncrementTable.TryParse(incrementBytes, schema!, out failure) is not { } table)
++            || DocumentIncrementTable.TryParse(incrementBytes, schema!, out failure, allowUnpairedHistory: true) is not { } table)
+         { diag?.WriteLine($"Record routing: not applied (DocumentIncrementTable: {failure ?? "missing"})"); return null; }
+         return new(census, rows, table);
+     }
